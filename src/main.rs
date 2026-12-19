@@ -2,6 +2,8 @@
 
 mod app;
 mod fonts;
+mod i18n;
+mod icon;
 mod layout;
 mod monitor;
 mod profiles;
@@ -20,7 +22,8 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([1180.0, 740.0])
         .with_min_inner_size([640.0, 400.0])
-        .with_title("NexTerm");
+        .with_title("NexTerm")
+        .with_icon(std::sync::Arc::new(icon::window_icon()));
 
     if cfg!(target_os = "macos") {
         viewport = viewport

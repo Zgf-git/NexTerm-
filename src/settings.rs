@@ -21,6 +21,9 @@ pub struct Settings {
     pub default_shell: Option<String>,
     pub transcript_dir: Option<String>,
     pub sidebar_open: bool,
+    pub language: String,
+    pub auto_record: bool,
+    pub log_highlight: bool,
 }
 
 impl Default for Settings {
@@ -34,6 +37,9 @@ impl Default for Settings {
             default_shell: None,
             transcript_dir: None,
             sidebar_open: true,
+            language: "zh".to_owned(),
+            auto_record: false,
+            log_highlight: true,
         }
     }
 }
@@ -69,6 +75,11 @@ impl Settings {
             .is_some_and(|s| s.trim().is_empty())
         {
             self.transcript_dir = None;
+        }
+        if !self.language.eq_ignore_ascii_case("en") {
+            self.language = "zh".to_owned();
+        } else {
+            self.language = "en".to_owned();
         }
     }
 }
@@ -116,11 +127,15 @@ mod tests {
             default_shell: Some("pwsh.exe".to_owned()),
             transcript_dir: None,
             sidebar_open: false,
+            language: "EN".to_owned(),
+            auto_record: true,
+            log_highlight: true,
         };
         s.sanitize();
         assert_eq!(s.font_size, MAX_FONT_SIZE);
         assert_eq!(s.line_height, MIN_LINE_HEIGHT);
         assert_eq!(s.mono_font, None);
+        assert_eq!(s.language, "en");
 
         let json = serde_json::to_string(&s).unwrap();
         let decoded: Settings = serde_json::from_str(&json).unwrap();

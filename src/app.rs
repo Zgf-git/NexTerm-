@@ -14,6 +14,7 @@ use eframe::egui::{
 };
 
 use crate::fonts;
+use crate::i18n::Lang;
 use crate::layout::{self, PaneNode, SplitDir};
 use crate::monitor::{self, MonitorMsg, TabMonitor};
 use crate::profiles::{self, AuthKind, Profile, SessionKind};
@@ -2180,15 +2181,32 @@ impl App {
         }
     }
 
+    fn lang(&self) -> Lang {
+        Lang::from_code(&self.settings.language)
+    }
+
     fn show_activity_bar(&mut self, ui: &mut egui::Ui, palette: &UiPalette) {
+        let lang = self.lang();
         ui.vertical_centered(|ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             ui.add_space(4.0);
 
             let items = [
-                (SidebarTab::Sessions, Icon::Server, "会话管理"),
-                (SidebarTab::Snippets, Icon::Bolt, "命令片段"),
-                (SidebarTab::Transcripts, Icon::History, "历史沉淀记录"),
+                (
+                    SidebarTab::Sessions,
+                    Icon::Server,
+                    lang.tr("会话管理", "Sessions"),
+                ),
+                (
+                    SidebarTab::Snippets,
+                    Icon::Bolt,
+                    lang.tr("命令片段", "Snippets"),
+                ),
+                (
+                    SidebarTab::Transcripts,
+                    Icon::History,
+                    lang.tr("历史沉淀记录", "Session Transcripts"),
+                ),
             ];
             for (kind, icon, tip) in items {
                 let active = self.settings.sidebar_open && self.sidebar_tab == kind;
@@ -2216,7 +2234,7 @@ impl App {
                     palette,
                     Icon::Settings,
                     self.settings_open,
-                    "设置 (Ctrl+,)",
+                    lang.tr("设置 (Ctrl+,)", "Settings (Ctrl+,)"),
                 )
                 .clicked()
                 {
@@ -4034,7 +4052,8 @@ impl App {
         let mut settings_changed = false;
         let mut reset_defaults = false;
 
-        egui::Window::new("设置")
+        let lang = self.lang();
+        egui::Window::new(lang.tr("设置", "Settings"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -4044,8 +4063,26 @@ impl App {
                     .num_columns(2)
                     .spacing([12.0, 8.0])
                     .show(ui, |ui| {
+                        // Interface language
+                        ui.label(lang.tr("界面语言", "Language"));
+                        egui::ComboBox::from_id_salt("settings_lang_combo")
+                            .selected_text(lang.display_name())
+                            .width(220.0)
+                            .show_ui(ui, |ui| {
+                                for candidate in [Lang::Zh, Lang::En] {
+                                    if ui
+                                        .selectable_label(lang == candidate, candidate.display_name())
+                                        .clicked()
+                                    {
+                                        self.settings.language = candidate.code().to_owned();
+                                        settings_changed = true;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
                         // Theme picker
-                        ui.label("配色主题");
+                        ui.label(lang.tr("配色主题", "Theme"));
                         ui.vertical(|ui| {
                             let current = theme::by_id(&self.settings.theme_id);
                             egui::ComboBox::from_id_salt("settings_theme_combo")
@@ -4102,7 +4139,7 @@ impl App {
                         ui.end_row();
 
                         // Font size
-                        ui.label("默认字号");
+                        ui.label(lang.tr("默认字号", "Default Font Size"));
                         ui.horizontal(|ui| {
                             if ui
                                 .add(
@@ -4118,7 +4155,7 @@ impl App {
                                 font_size_changed = true;
                                 settings_changed = true;
                             }
-                            if ui.small_button("默认").clicked() {
+                            if ui.small_button(lang.tr("默认", "Reset")).clicked() {
                                 self.settings.font_size = DEFAULT_FONT_SIZE;
                                 font_size_changed = true;
                                 settings_changed = true;
@@ -4127,7 +4164,7 @@ impl App {
                         ui.end_row();
 
                         // Line height
-                        ui.label("行高倍率");
+                        ui.label(lang.tr("行高倍率", "Line Height"));
                         ui.horizontal(|ui| {
                             if ui
                                 .add(
@@ -4142,7 +4179,7 @@ impl App {
                             {
                                 settings_changed = true;
                             }
-                            if ui.small_button("默认").clicked() {
+                            if ui.small_button(lang.tr("默认", "Reset")).clicked() {
                                 self.settings.line_height = DEFAULT_LINE_HEIGHT;
                                 settings_changed = true;
                             }
@@ -4150,23 +4187,27 @@ impl App {
                         ui.end_row();
 
                         // Font filter
-                        ui.label("筛选字体");
+                        ui.label(lang.tr("筛选字体", "Filter Fonts"));
                         ui.add(
                             TextEdit::singleline(&mut self.font_filter)
                                 .desired_width(220.0)
-                                .hint_text("输入关键字筛选下方系统字体…"),
+                                .hint_text(lang.tr(
+                                    "输入关键字筛选下方系统字体…",
+                                    "Type keyword to filter system fonts…",
+                                )),
                         );
                         ui.end_row();
 
                         let filter_lower = self.font_filter.trim().to_lowercase();
+                        let auto_text = lang.tr("自动（推荐）", "Auto (Recommended)");
 
                         // Monospace font
-                        ui.label("等宽字体");
+                        ui.label(lang.tr("等宽字体", "Monospace Font"));
                         let mono_label = self
                             .settings
                             .mono_font
                             .as_deref()
-                            .unwrap_or("自动（推荐）");
+                            .unwrap_or(auto_text);
                         egui::ComboBox::from_id_salt("settings_mono_font_combo")
                             .selected_text(mono_label)
                             .width(220.0)
@@ -4174,7 +4215,7 @@ impl App {
                                 if ui
                                     .selectable_label(
                                         self.settings.mono_font.is_none(),
-                                        "自动（推荐）",
+                                        auto_text,
                                     )
                                     .clicked()
                                 {
@@ -4200,12 +4241,12 @@ impl App {
                         ui.end_row();
 
                         // CJK fallback font
-                        ui.label("中文回退字体");
+                        ui.label(lang.tr("中文回退字体", "CJK Fallback Font"));
                         let cjk_label = self
                             .settings
                             .cjk_font
                             .as_deref()
-                            .unwrap_or("自动（推荐）");
+                            .unwrap_or(auto_text);
                         egui::ComboBox::from_id_salt("settings_cjk_font_combo")
                             .selected_text(cjk_label)
                             .width(220.0)
@@ -4213,7 +4254,7 @@ impl App {
                                 if ui
                                     .selectable_label(
                                         self.settings.cjk_font.is_none(),
-                                        "自动（推荐）",
+                                        auto_text,
                                     )
                                     .clicked()
                                 {
@@ -4239,11 +4280,14 @@ impl App {
                         ui.end_row();
 
                         // Default shell
-                        ui.label("默认本地 Shell");
+                        ui.label(lang.tr("默认本地 Shell", "Default Local Shell"));
                         let shell_edit = ui.add(
                             TextEdit::singleline(&mut self.shell_draft)
                                 .desired_width(220.0)
-                                .hint_text("留空使用系统默认 PowerShell"),
+                                .hint_text(lang.tr(
+                                    "留空使用系统默认 Shell",
+                                    "Leave empty for system default shell",
+                                )),
                         );
                         if shell_edit.changed() {
                             let trimmed = self.shell_draft.trim();
@@ -4257,11 +4301,14 @@ impl App {
                         ui.end_row();
 
                         // Transcript directory
-                        ui.label("记录沉淀目录");
+                        ui.label(lang.tr("记录沉淀目录", "Transcript Directory"));
                         let tdir_edit = ui.add(
                             TextEdit::singleline(&mut self.transcript_dir_draft)
                                 .desired_width(220.0)
-                                .hint_text("留空默认 Documents\\rust-term-sessions"),
+                                .hint_text(lang.tr(
+                                    "留空默认 Documents/rust-term-sessions",
+                                    "Default: Documents/rust-term-sessions",
+                                )),
                         );
                         if tdir_edit.changed() {
                             let trimmed = self.transcript_dir_draft.trim();
@@ -4278,17 +4325,21 @@ impl App {
 
                 ui.separator();
                 ui.label(
-                    RichText::new(format!("配置文件：{}", settings::settings_path().display()))
-                        .small()
-                        .weak(),
+                    RichText::new(format!(
+                        "{}{}",
+                        lang.tr("配置文件：", "Config: "),
+                        settings::settings_path().display()
+                    ))
+                    .small()
+                    .weak(),
                 );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if ui.button("恢复默认设置").clicked() {
+                    if ui.button(lang.tr("恢复默认设置", "Reset Defaults")).clicked() {
                         reset_defaults = true;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("关闭").clicked() {
+                        if ui.button(lang.tr("关闭", "Close")).clicked() {
                             close_clicked = true;
                         }
                     });
