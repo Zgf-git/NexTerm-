@@ -1,0 +1,5 @@
+/target
+/.vs
+*.zip
+.DS_Store
+Thumbs.db

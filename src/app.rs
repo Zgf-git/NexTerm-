@@ -1,0 +1,4875 @@
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{TermMode, point_to_viewport, viewport_to_point};
+use alacritty_terminal::vte::ansi::CursorShape;
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, Event, FontId, ImeEvent, Key, Layout, Modifiers,
+    PointerButton, Pos2, Rect, RichText, Sense, Stroke, TextEdit, vec2,
+};
+
+use crate::fonts;
+use crate::layout::{self, PaneNode, SplitDir};
+use crate::monitor::{self, MonitorMsg, TabMonitor};
+use crate::profiles::{self, AuthKind, Profile, SessionKind};
+use crate::search::SearchState;
+use crate::session::{BoxError, HostKeyDecision, HostKeyPrompt, Session};
+use crate::settings::{
+    self, DEFAULT_FONT_SIZE, DEFAULT_LINE_HEIGHT, MAX_FONT_SIZE, MAX_LINE_HEIGHT, MIN_FONT_SIZE,
+    MIN_LINE_HEIGHT, Settings,
+};
+use crate::sftp::{self, SftpPanel};
+use crate::snippets::{self, Snippet};
+use crate::theme::{self, Theme};
+use crate::transcript::{self, TranscriptEntry, TranscriptFormat};
+use crate::ui_style::{self, Icon, UiPalette};
+
+const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
+const PREEDIT_COLOR: Color32 = Color32::from_rgb(255, 214, 120);
+const SEARCH_MATCH_COLOR: Color32 = Color32::from_rgba_unmultiplied_const(220, 200, 70, 95);
+const SEARCH_CURRENT_COLOR: Color32 = Color32::from_rgba_unmultiplied_const(235, 150, 35, 175);
+
+struct SshConnectMsg {
+    tab_id: u64,
+    pane_id: u64,
+    result: Result<Session, String>,
+}
+
+struct Pane {
+    id: u64,
+    state: PaneState,
+}
+
+enum PaneState {
+    Connecting { detail: String },
+    Failed { error: String },
+    Terminal(Box<TerminalView>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaneAction {
+    None,
+    Split(SplitDir),
+    ClosePane,
+    ExportTranscript,
+}
+
+struct Tab {
+    id: u64,
+    title: String,
+    panes: Vec<Pane>,
+    layout: PaneNode,
+    active_pane: u64,
+    sftp: Option<SftpPanel>,
+    monitor: Option<TabMonitor>,
+}
+
+impl Tab {
+    fn single(id: u64, title: String, pane_id: u64, state: PaneState) -> Self {
+        Self {
+            id,
+            title,
+            panes: vec![Pane { id: pane_id, state }],
+            layout: PaneNode::Leaf(pane_id),
+            active_pane: pane_id,
+            sftp: None,
+            monitor: None,
+        }
+    }
+
+    fn active_pane_ref(&self) -> Option<&Pane> {
+        self.panes.iter().find(|p| p.id == self.active_pane)
+    }
+
+    fn active_pane_mut(&mut self) -> Option<&mut Pane> {
+        let id = self.active_pane;
+        self.panes.iter_mut().find(|p| p.id == id)
+    }
+
+    fn active_terminal_ref(&self) -> Option<&TerminalView> {
+        match self.active_pane_ref().map(|p| &p.state) {
+            Some(PaneState::Terminal(view)) => Some(view),
+            _ => None,
+        }
+    }
+
+    fn active_terminal_mut(&mut self) -> Option<&mut TerminalView> {
+        match self.active_pane_mut().map(|p| &mut p.state) {
+            Some(PaneState::Terminal(view)) => Some(view),
+            _ => None,
+        }
+    }
+
+    fn ssh_handle(&self) -> Option<sftp::SshHandle> {
+        if let Some(PaneState::Terminal(view)) = self.active_pane_ref().map(|p| &p.state)
+            && let Some(handle) = view.session.ssh_handle() {
+                return Some(handle);
+            }
+        self.panes.iter().find_map(|p| match &p.state {
+            PaneState::Terminal(view) => view.session.ssh_handle(),
+            _ => None,
+        })
+    }
+
+    fn focus_active(&mut self) {
+        if let Some(view) = self.active_terminal_mut() {
+            view.needs_focus = true;
+        }
+    }
+}
+
+struct TerminalView {
+    egui_id: egui::Id,
+    session: Session,
+    font_size: f32,
+    cols: usize,
+    rows: usize,
+    preedit: String,
+    cursor_rect: Rect,
+    scroll_acc: f32,
+    selecting: bool,
+    selection_moved: bool,
+    selection_start: Option<(usize, usize)>,
+    last_click_time: Option<Instant>,
+    last_click_cell: Option<(usize, usize)>,
+    click_count: u8,
+    search: SearchState,
+    needs_focus: bool,
+}
+
+impl TerminalView {
+    fn new(session: Session, pane_id: u64, font_size: f32) -> Self {
+        Self {
+            egui_id: egui::Id::unique(("terminal", pane_id)),
+            session,
+            font_size,
+            cols: 80,
+            rows: 24,
+            preedit: String::new(),
+            cursor_rect: Rect::from_min_size(Pos2::ZERO, vec2(1.0, 1.0)),
+            scroll_acc: 0.0,
+            selecting: false,
+            selection_moved: false,
+            selection_start: None,
+            last_click_time: None,
+            last_click_cell: None,
+            click_count: 0,
+            search: SearchState::default(),
+            needs_focus: true,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        rect: Rect,
+        theme: &Theme,
+        default_font_size: f32,
+        line_height: f32,
+        clipboard: &mut Option<arboard::Clipboard>,
+        allow_input: bool,
+        is_active_pane: bool,
+    ) -> (bool, PaneAction) {
+        let response = ui.interact(rect, self.egui_id, Sense::click());
+        let clicked = response.clicked() || response.secondary_clicked();
+        if response.clicked() {
+            ctx.memory_mut(|m| m.request_focus(self.egui_id));
+        }
+        if self.needs_focus {
+            ctx.memory_mut(|m| m.request_focus(self.egui_id));
+            self.needs_focus = false;
+        }
+        let has_focus = is_active_pane && ui.memory(|memory| memory.has_focus(self.egui_id));
+        if has_focus && allow_input {
+            // Lock Tab, Arrow keys, and Escape to the terminal so egui's keyboard focus
+            // navigation never steals focus away from the terminal when pressing arrows/Tab/Esc.
+            ctx.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    self.egui_id,
+                    egui::EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    },
+                );
+            });
+        }
+        if !has_focus && !self.preedit.is_empty() {
+            self.preedit.clear();
+        }
+
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, CornerRadius::ZERO, theme.bg);
+        let content_rect = Rect::from_min_max(
+            Pos2::new(rect.min.x + 6.0, rect.min.y + 4.0),
+            Pos2::new((rect.max.x - 6.0).max(rect.min.x + 20.0), (rect.max.y - 4.0).max(rect.min.y + 20.0)),
+        );
+        let font_id = FontId::monospace(self.font_size);
+
+        let sample = painter.layout_no_wrap(
+            "MMMMMMMMMM".to_owned(),
+            font_id.clone(),
+            Color32::WHITE,
+        );
+        let cell_w = (sample.size().x / 10.0).max(1.0);
+        let raw_cell_h = painter
+            .layout_no_wrap("Mg".to_owned(), font_id.clone(), Color32::WHITE)
+            .size()
+            .y
+            .max(1.0);
+        let cell_h = (raw_cell_h * line_height).max(1.0);
+        let text_y_offset = ((cell_h - raw_cell_h) * 0.5).max(0.0);
+
+        let cols = ((content_rect.width() / cell_w).floor() as usize).max(2);
+        let rows = ((content_rect.height() / cell_h).floor() as usize).max(1);
+        if cols != self.cols || rows != self.rows {
+            self.session
+                .resize(cols, rows, cell_w, cell_h, ctx.pixels_per_point());
+            self.cols = cols;
+            self.rows = rows;
+        }
+
+        self.paint_terminal(&painter, content_rect, theme, &font_id, cell_w, cell_h, text_y_offset);
+
+        let mut menu_open = false;
+        let mut pane_action = PaneAction::None;
+        let has_selection = self
+            .session
+            .term
+            .lock()
+            .ok()
+            .and_then(|term| term.selection_to_string())
+            .is_some_and(|s| !s.is_empty());
+        response.context_menu(|ui| {
+            menu_open = true;
+            if ui
+                .add_enabled(has_selection, egui::Button::new("复制 (Ctrl+Shift+C)"))
+                .clicked()
+            {
+                self.copy_selection(ctx);
+                self.needs_focus = true;
+                ui.close();
+            }
+            if ui.button("粘贴 (Ctrl+Shift+V)").clicked() {
+                if let Some(text) = read_clipboard(clipboard) {
+                    self.paste_text(&text);
+                }
+                self.needs_focus = true;
+                ui.close();
+            }
+            if ui.button("全选").clicked() {
+                self.select_all();
+                self.needs_focus = true;
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("搜索… (Ctrl+Shift+F)").clicked() {
+                self.search.open_and_focus();
+                if let Ok(term) = self.session.term.lock() {
+                    self.search.update_matches(&term);
+                }
+                ui.close();
+            }
+            if ui.button("清屏 (Ctrl+L)").clicked() {
+                if let Ok(mut term) = self.session.term.lock() {
+                    term.scroll_display(Scroll::Bottom);
+                }
+                self.session.write(b"\x0c");
+                self.needs_focus = true;
+                ui.close();
+            }
+            if ui.button("导出会话记录… (Ctrl+Shift+S)").clicked() {
+                pane_action = PaneAction::ExportTranscript;
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("向右分屏 (Ctrl+Shift+D)").clicked() {
+                pane_action = PaneAction::Split(SplitDir::Horizontal);
+                ui.close();
+            }
+            if ui.button("向下分屏 (Ctrl+Shift+E)").clicked() {
+                pane_action = PaneAction::Split(SplitDir::Vertical);
+                ui.close();
+            }
+            if ui.button("关闭当前窗格 (Ctrl+Shift+W)").clicked() {
+                pane_action = PaneAction::ClosePane;
+                ui.close();
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(format!("字号 {:.0}px", self.font_size));
+                if ui.small_button("−").clicked() {
+                    adjust_font_size(&mut self.font_size, -1.0);
+                }
+                if ui.small_button("+").clicked() {
+                    adjust_font_size(&mut self.font_size, 1.0);
+                }
+                if ui.small_button("重置").clicked() {
+                    self.font_size = default_font_size;
+                }
+            });
+        });
+
+        // Use discrete raw wheel / zoom events so a single notch changes font size by exactly 1px
+        // instead of firing on every frame of egui's smooth zoom animation.
+        let (scroll_y, wheel_steps, zoom_steps, ctrl_held) = ui.input(|input| {
+            let mut wheel_steps = 0i32;
+            let mut zoom_steps = 0i32;
+            for ev in &input.events {
+                match ev {
+                    Event::MouseWheel { delta, .. } if delta.y != 0.0 => {
+                        wheel_steps += if delta.y > 0.0 { 1 } else { -1 };
+                    }
+                    Event::Zoom(factor) if (*factor - 1.0).abs() > 0.001 => {
+                        zoom_steps += if *factor > 1.0 { 1 } else { -1 };
+                    }
+                    _ => {}
+                }
+            }
+            (
+                input.smooth_scroll_delta.y,
+                wheel_steps,
+                zoom_steps,
+                input.modifiers.command || input.modifiers.ctrl,
+            )
+        });
+        if response.hovered() && !menu_open {
+            if ctrl_held {
+                let steps = if wheel_steps != 0 {
+                    wheel_steps
+                } else {
+                    zoom_steps
+                };
+                if steps != 0 {
+                    adjust_font_size(&mut self.font_size, steps as f32);
+                    ctx.request_repaint();
+                }
+            } else if scroll_y != 0.0 {
+                self.scroll_acc += scroll_y;
+                let lines = (self.scroll_acc / cell_h).trunc() as i32;
+                if lines != 0 {
+                    self.scroll_acc -= lines as f32 * cell_h;
+                    if let Ok(mut term) = self.session.term.lock() {
+                        term.scroll_display(Scroll::Delta(lines));
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        let search_bar_focused = self.show_search_bar(ctx, rect, &UiPalette::from_theme(theme));
+
+        if has_focus && allow_input && !menu_open && !search_bar_focused {
+            let events = ui.input(|input| input.events.clone());
+            for event in &events {
+                self.handle_event(
+                    event,
+                    ctx,
+                    content_rect.min,
+                    cell_w,
+                    cell_h,
+                    default_font_size,
+                    clipboard,
+                );
+            }
+        }
+
+        if !self.preedit.is_empty() {
+            let pos = self.cursor_rect.min;
+            let galley = painter.layout_no_wrap(
+                self.preedit.clone(),
+                font_id.clone(),
+                PREEDIT_COLOR,
+            );
+            let preedit_rect = Rect::from_min_size(pos, galley.size());
+            painter.rect_filled(
+                preedit_rect.expand(2.0),
+                CornerRadius::same(3),
+                Color32::from_rgba_unmultiplied(0, 0, 0, 180),
+            );
+            let underline_y = pos.y + cell_h - 1.5;
+            painter.line_segment(
+                [
+                    Pos2::new(pos.x, underline_y),
+                    Pos2::new(
+                        pos.x + self.preedit.chars().count() as f32 * cell_w,
+                        underline_y,
+                    ),
+                ],
+                Stroke::new(1.5, PREEDIT_COLOR),
+            );
+            painter.galley(pos, galley, PREEDIT_COLOR);
+        }
+
+        if has_focus {
+            let cursor_rect = self.cursor_rect;
+            ui.output_mut(|output| {
+                output.ime = Some(egui::output::IMEOutput {
+                    purpose: egui::IMEPurpose::Normal,
+                    rect,
+                    cursor_rect,
+                    should_interrupt_composition: false,
+                });
+            });
+        }
+
+        if self.session.exited.load(Ordering::SeqCst) {
+            painter.text(
+                rect.max - vec2(10.0, 8.0),
+                Align2::RIGHT_BOTTOM,
+                "进程已退出",
+                FontId::proportional(12.0),
+                Color32::from_rgb(150, 150, 150),
+            );
+        }
+
+        (clicked, pane_action)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_terminal(
+        &mut self,
+        painter: &egui::Painter,
+        rect: Rect,
+        theme: &Theme,
+        font_id: &FontId,
+        cw: f32,
+        ch: f32,
+        text_y_offset: f32,
+    ) {
+        let origin = rect.min;
+        let cols = self.cols;
+        let rows = self.rows;
+
+        let term = match self.session.term.lock() {
+            Ok(term) => term,
+            Err(_) => return,
+        };
+        let content = term.renderable_content();
+        let colors = content.colors;
+
+        let mut glyphs: Vec<(Pos2, String, Color32, f32, u8)> = Vec::new();
+
+        for (index, item) in content.display_iter.enumerate() {
+            let row = index / cols;
+            let col = index % cols;
+            if row >= rows {
+                break;
+            }
+
+            let cell = item.cell;
+            let flags = cell.flags;
+
+            let mut fg = theme.resolve(cell.fg, colors, flags.contains(Flags::BOLD));
+            let mut bg = theme.resolve(cell.bg, colors, false);
+            if flags.contains(Flags::INVERSE) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if flags.contains(Flags::DIM) {
+                fg = theme::dim(fg);
+            }
+
+            let cell_pos = origin + vec2(col as f32 * cw, row as f32 * ch);
+            let cell_rect = Rect::from_min_size(cell_pos, vec2(cw, ch));
+            if bg != theme.bg {
+                painter.rect_filled(cell_rect, CornerRadius::ZERO, bg);
+            }
+
+            if let Some(is_current) = self.search.match_kind_at(item.point) {
+                let color = if is_current {
+                    SEARCH_CURRENT_COLOR
+                } else {
+                    SEARCH_MATCH_COLOR
+                };
+                painter.rect_filled(cell_rect, CornerRadius::ZERO, color);
+            }
+
+            let selected = match &content.selection {
+                Some(range) => {
+                    range.contains(item.point)
+                        || (flags.contains(Flags::WIDE_CHAR)
+                            && range.contains(Point::new(item.point.line, item.point.column + 1)))
+                }
+                None => false,
+            };
+            if selected {
+                painter.rect_filled(cell_rect, CornerRadius::ZERO, theme.selection);
+            }
+
+            if flags.intersects(
+                Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER | Flags::HIDDEN,
+            ) {
+                continue;
+            }
+
+            if cell.c == ' ' && cell.zerowidth().is_none() {
+                continue;
+            }
+
+            let mut text = String::new();
+            text.push(cell.c);
+            if let Some(zerowidth) = cell.zerowidth() {
+                for ch in zerowidth {
+                    text.push(*ch);
+                }
+            }
+
+            let width_cells = if flags.contains(Flags::WIDE_CHAR) {
+                2.0
+            } else {
+                1.0
+            };
+            let underline = flags.intersects(Flags::ALL_UNDERLINES) as u8;
+            let strikeout = (flags.contains(Flags::STRIKEOUT) as u8) << 1;
+            glyphs.push((cell_pos, text, fg, width_cells * cw, underline | strikeout));
+        }
+
+        for (pos, text, color, width, decor) in glyphs {
+            painter.text(
+                Pos2::new(pos.x, pos.y + text_y_offset),
+                Align2::LEFT_TOP,
+                text,
+                font_id.clone(),
+                color,
+            );
+            if decor & 1 != 0 {
+                let y = pos.y + ch - 1.5;
+                painter.line_segment(
+                    [Pos2::new(pos.x, y), Pos2::new(pos.x + width, y)],
+                    Stroke::new(1.0, color),
+                );
+            }
+            if decor & 2 != 0 {
+                let y = pos.y + ch * 0.5;
+                painter.line_segment(
+                    [Pos2::new(pos.x, y), Pos2::new(pos.x + width, y)],
+                    Stroke::new(1.0, color),
+                );
+            }
+        }
+
+        let block_cursor_fill = if theme.is_light {
+            Color32::from_rgba_unmultiplied(60, 80, 100, 90)
+        } else {
+            Color32::from_rgba_unmultiplied(225, 235, 255, 95)
+        };
+
+        let mut cursor_rect = self.cursor_rect;
+        if let Some(point) = point_to_viewport(content.display_offset, content.cursor.point)
+            && point.line < rows && point.column.0 < cols {
+                let pos =
+                    origin + vec2(point.column.0 as f32 * cw, point.line as f32 * ch);
+                let cell_rect = Rect::from_min_size(pos, vec2(cw, ch));
+                cursor_rect = cell_rect;
+
+                match content.cursor.shape {
+                    CursorShape::Hidden => {}
+                    CursorShape::Block | CursorShape::HollowBlock => {
+                        painter.rect_filled(cell_rect, CornerRadius::ZERO, block_cursor_fill);
+                    }
+                    CursorShape::Underline => {
+                        let y = pos.y + ch - 2.0;
+                        painter.line_segment(
+                            [Pos2::new(pos.x, y), Pos2::new(pos.x + cw, y)],
+                            Stroke::new(2.0, theme.cursor),
+                        );
+                    }
+                    CursorShape::Beam => {
+                        painter.line_segment(
+                            [
+                                Pos2::new(pos.x + 1.0, pos.y),
+                                Pos2::new(pos.x + 1.0, pos.y + ch),
+                            ],
+                            Stroke::new(2.0, theme.cursor),
+                        );
+                    }
+                }
+            }
+        self.cursor_rect = cursor_rect;
+    }
+
+    fn show_search_bar(&mut self, ctx: &egui::Context, rect: Rect, palette: &UiPalette) -> bool {
+        if !self.search.open {
+            return false;
+        }
+        let mut input_focused = false;
+        let mut query_changed = false;
+        let mut toggle_case = false;
+        let mut go_next = false;
+        let mut go_prev = false;
+        let mut close = false;
+
+        let anchor_pos = Pos2::new(rect.max.x - 14.0, rect.min.y + 10.0);
+        egui::Area::new(egui::Id::unique(("search_bar", self.egui_id)))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::RIGHT_TOP)
+            .fixed_pos(anchor_pos)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(palette.surface_bg)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let edit = ui.add(
+                                TextEdit::singleline(&mut self.search.query)
+                                    .desired_width(180.0)
+                                    .hint_text("搜索终端输出…"),
+                            );
+                            if self.search.focus_input {
+                                edit.request_focus();
+                                self.search.focus_input = false;
+                            }
+                            let focused_or_lost = edit.has_focus() || edit.lost_focus();
+                            input_focused = edit.has_focus();
+                            if edit.changed() {
+                                query_changed = true;
+                            }
+                            if focused_or_lost {
+                                let (enter, shift, esc) = ui.input(|i| {
+                                    (
+                                        i.key_pressed(Key::Enter),
+                                        i.modifiers.shift,
+                                        i.key_pressed(Key::Escape),
+                                    )
+                                });
+                                if esc {
+                                    close = true;
+                                } else if enter {
+                                    if shift {
+                                        go_prev = true;
+                                    } else {
+                                        go_next = true;
+                                    }
+                                    edit.request_focus();
+                                }
+                            }
+
+                            let count_text = if self.search.query.is_empty() {
+                                String::new()
+                            } else if self.search.matches.is_empty() {
+                                "0/0".to_owned()
+                            } else {
+                                format!("{}/{}", self.search.current + 1, self.search.matches.len())
+                            };
+                            if !count_text.is_empty() {
+                                ui.label(
+                                    RichText::new(count_text)
+                                        .small()
+                                        .color(if self.search.matches.is_empty() {
+                                            Color32::LIGHT_RED
+                                        } else {
+                                            Color32::from_rgb(190, 195, 205)
+                                        }),
+                                );
+                            }
+
+                            if ui
+                                .selectable_label(self.search.case_sensitive, "Aa")
+                                .on_hover_text("区分大小写")
+                                .clicked()
+                            {
+                                toggle_case = true;
+                            }
+                            if ui
+                                .small_button("↑")
+                                .on_hover_text("上一个 (Shift+Enter)")
+                                .clicked()
+                            {
+                                go_prev = true;
+                            }
+                            if ui
+                                .small_button("↓")
+                                .on_hover_text("下一个 (Enter)")
+                                .clicked()
+                            {
+                                go_next = true;
+                            }
+                            if ui.small_button("×").on_hover_text("关闭 (Esc)").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+            });
+
+        if toggle_case {
+            self.search.case_sensitive = !self.search.case_sensitive;
+            query_changed = true;
+        }
+        if query_changed {
+            if let Ok(mut term) = self.session.term.lock() {
+                self.search.update_matches(&term);
+                self.search.jump_nearest_to_bottom(&mut term);
+            }
+            ctx.request_repaint();
+        }
+        if go_next {
+            if let Ok(mut term) = self.session.term.lock() {
+                self.search.update_matches(&term);
+                self.search.jump_next(&mut term);
+            }
+            ctx.request_repaint();
+        }
+        if go_prev {
+            if let Ok(mut term) = self.session.term.lock() {
+                self.search.update_matches(&term);
+                self.search.jump_prev(&mut term);
+            }
+            ctx.request_repaint();
+        }
+        if close {
+            self.search.close();
+            self.needs_focus = true;
+            ctx.request_repaint();
+        }
+
+        input_focused
+    }
+
+    fn select_all(&mut self) {
+        if let Ok(mut term) = self.session.term.lock() {
+            let top = term.grid().topmost_line();
+            let bottom = term.grid().bottommost_line();
+            let last_col = Column(term.grid().columns().saturating_sub(1));
+            let mut selection = Selection::new(SelectionType::Lines, Point::new(top, Column(0)), Side::Left);
+            selection.update(Point::new(bottom, last_col), Side::Right);
+            term.selection = Some(selection);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_event(
+        &mut self,
+        event: &Event,
+        ctx: &egui::Context,
+        origin: Pos2,
+        cw: f32,
+        ch: f32,
+        default_font_size: f32,
+        clipboard: &mut Option<arboard::Clipboard>,
+    ) {
+        match event {
+            Event::Text(text) => {
+                self.session.write(text.as_bytes());
+            }
+            Event::Paste(text) => {
+                self.paste_text(text);
+            }
+            Event::Copy => {
+                if !self.copy_selection(ctx) {
+                    self.session.write(b"\x03");
+                }
+            }
+            Event::Cut => {
+                self.session.write(b"\x18");
+            }
+            Event::Ime(ImeEvent::Preedit { text, .. }) => {
+                self.preedit = text.clone();
+                ctx.request_repaint();
+            }
+            Event::Ime(ImeEvent::Commit(text)) => {
+                self.preedit.clear();
+                self.session.write(text.as_bytes());
+                ctx.request_repaint();
+            }
+            Event::Ime(_) => {}
+            Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                self.handle_key(*key, *modifiers, ctx, default_font_size, clipboard);
+            }
+            Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                ..
+            } if *button == PointerButton::Primary => {
+                if *pressed {
+                    if let Some((row, col)) =
+                        cell_at(*pos, origin, cw, ch, self.cols, self.rows)
+                    {
+                        let now = Instant::now();
+                        let same_spot = self.last_click_cell.is_some_and(|(lr, lc)| {
+                            lr == row && lc.abs_diff(col) <= 1
+                        });
+                        let within_window = self
+                            .last_click_time
+                            .is_some_and(|t| now.duration_since(t) <= MULTI_CLICK_WINDOW);
+
+                        if same_spot && within_window {
+                            self.click_count = (self.click_count % 3) + 1;
+                        } else {
+                            self.click_count = 1;
+                        }
+                        self.last_click_time = Some(now);
+                        self.last_click_cell = Some((row, col));
+
+                        let sel_type = match self.click_count {
+                            2 => SelectionType::Semantic,
+                            3 => SelectionType::Lines,
+                            _ => SelectionType::Simple,
+                        };
+                        let side = if (pos.x - origin.x - col as f32 * cw) < cw * 0.5 {
+                            Side::Left
+                        } else {
+                            Side::Right
+                        };
+
+                        self.selecting = true;
+                        self.selection_moved = self.click_count >= 2;
+                        self.selection_start = Some((row, col));
+                        if let Ok(mut term) = self.session.term.lock() {
+                            let offset = term.grid().display_offset();
+                            let point = viewport_to_point(offset, Point::new(row, Column(col)));
+                            term.selection = Some(Selection::new(sel_type, point, side));
+                        }
+                        ctx.request_repaint();
+                    }
+                } else if self.selecting {
+                    self.selecting = false;
+                    let (row, col) = clamp_cell(*pos, origin, cw, ch, self.cols, self.rows);
+                    let side = if (pos.x - origin.x - col as f32 * cw) < cw * 0.5 {
+                        Side::Left
+                    } else {
+                        Side::Right
+                    };
+                    if let Ok(mut term) = self.session.term.lock() {
+                        let offset = term.grid().display_offset();
+                        let point = viewport_to_point(offset, Point::new(row, Column(col)));
+                        if let Some(selection) = term.selection.as_mut() {
+                            selection.update(point, side);
+                        }
+                        if self.click_count == 1 && !self.selection_moved {
+                            term.selection = None;
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            Event::PointerMoved(pos)
+                if self.selecting => {
+                    let (row, col) = clamp_cell(*pos, origin, cw, ch, self.cols, self.rows);
+                    if let Some(start) = self.selection_start
+                        && start != (row, col) {
+                            self.selection_moved = true;
+                        }
+                    let side = if (pos.x - origin.x - col as f32 * cw) < cw * 0.5 {
+                        Side::Left
+                    } else {
+                        Side::Right
+                    };
+                    if let Ok(mut term) = self.session.term.lock() {
+                        let offset = term.grid().display_offset();
+                        let point = viewport_to_point(offset, Point::new(row, Column(col)));
+                        if let Some(selection) = term.selection.as_mut() {
+                            selection.update(point, side);
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            _ => {}
+        }
+    }
+
+    fn copy_selection(&mut self, ctx: &egui::Context) -> bool {
+        let text = match self.session.term.lock() {
+            Ok(term) => term.selection_to_string(),
+            Err(_) => None,
+        };
+        match text {
+            Some(text) if !text.is_empty() => {
+                ctx.output_mut(|output| {
+                    output.commands.push(egui::OutputCommand::CopyText(text));
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn paste_text(&mut self, text: &str) {
+        let bracketed = self
+            .session
+            .term
+            .lock()
+            .map(|term| term.mode().contains(TermMode::BRACKETED_PASTE))
+            .unwrap_or(false);
+        if bracketed {
+            self.session.write(b"\x1b[200~");
+            self.session.write(text.as_bytes());
+            self.session.write(b"\x1b[201~");
+        } else {
+            self.session.write(text.as_bytes());
+        }
+    }
+
+    fn handle_key(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+        ctx: &egui::Context,
+        default_font_size: f32,
+        clipboard: &mut Option<arboard::Clipboard>,
+    ) {
+        if modifiers.ctrl && modifiers.shift {
+            match key {
+                Key::C => {
+                    self.copy_selection(ctx);
+                    return;
+                }
+                Key::V => {
+                    if let Some(text) = read_clipboard(clipboard) {
+                        self.paste_text(&text);
+                    }
+                    return;
+                }
+                Key::F => {
+                    self.search.open_and_focus();
+                    if let Ok(term) = self.session.term.lock() {
+                        self.search.update_matches(&term);
+                    }
+                    return;
+                }
+                Key::Plus | Key::Equals => {
+                    adjust_font_size(&mut self.font_size, 1.0);
+                    return;
+                }
+                Key::D | Key::E | Key::W | Key::T | Key::S | Key::Tab => {
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if modifiers.ctrl && key == Key::Tab {
+            return;
+        }
+        if modifiers.alt
+            && matches!(
+                key,
+                Key::ArrowUp
+                    | Key::ArrowDown
+                    | Key::ArrowLeft
+                    | Key::ArrowRight
+                    | Key::Num1
+                    | Key::Num2
+                    | Key::Num3
+                    | Key::Num4
+                    | Key::Num5
+                    | Key::Num6
+                    | Key::Num7
+                    | Key::Num8
+                    | Key::Num9
+            )
+        {
+            return;
+        }
+        if modifiers.command && !modifiers.alt {
+            match key {
+                Key::Equals | Key::Plus => {
+                    adjust_font_size(&mut self.font_size, 1.0);
+                    return;
+                }
+                Key::Minus => {
+                    adjust_font_size(&mut self.font_size, -1.0);
+                    return;
+                }
+                Key::Num0 if !modifiers.shift => {
+                    self.font_size = default_font_size;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if modifiers.shift && key == Key::Insert {
+            if let Some(text) = read_clipboard(clipboard) {
+                self.paste_text(&text);
+            }
+            return;
+        }
+
+        if modifiers.ctrl && !modifiers.shift && !modifiers.alt
+            && let Some(letter) = key_to_lower_letter(key) {
+                let code = letter & 0x1f;
+                self.session.write(&[code]);
+                return;
+            }
+
+        let app_cursor = self
+            .session
+            .term
+            .lock()
+            .map(|term| term.mode().contains(TermMode::APP_CURSOR))
+            .unwrap_or(false);
+
+        let seq: Option<&'static [u8]> = match key {
+            Key::Enter => Some(b"\r"),
+            Key::Backspace => Some(b"\x7f"),
+            Key::Tab => {
+                if modifiers.shift {
+                    Some(b"\x1b[Z")
+                } else {
+                    Some(b"\t")
+                }
+            }
+            Key::Escape => Some(b"\x1b"),
+            Key::ArrowUp => Some(if modifiers.ctrl {
+                b"\x1b[1;5A"
+            } else if app_cursor {
+                b"\x1bOA"
+            } else {
+                b"\x1b[A"
+            }),
+            Key::ArrowDown => Some(if modifiers.ctrl {
+                b"\x1b[1;5B"
+            } else if app_cursor {
+                b"\x1bOB"
+            } else {
+                b"\x1b[B"
+            }),
+            Key::ArrowRight => Some(if modifiers.ctrl {
+                b"\x1b[1;5C"
+            } else if app_cursor {
+                b"\x1bOC"
+            } else {
+                b"\x1b[C"
+            }),
+            Key::ArrowLeft => Some(if modifiers.ctrl {
+                b"\x1b[1;5D"
+            } else if app_cursor {
+                b"\x1bOD"
+            } else {
+                b"\x1b[D"
+            }),
+            Key::Home => Some(if app_cursor { b"\x1bOH" } else { b"\x1b[H" }),
+            Key::End => Some(if app_cursor { b"\x1bOF" } else { b"\x1b[F" }),
+            Key::Insert => Some(b"\x1b[2~"),
+            Key::Delete => Some(b"\x1b[3~"),
+            Key::PageUp => Some(b"\x1b[5~"),
+            Key::PageDown => Some(b"\x1b[6~"),
+            Key::F1 => Some(b"\x1bOP"),
+            Key::F2 => Some(b"\x1bOQ"),
+            Key::F3 => Some(b"\x1bOR"),
+            Key::F4 => Some(b"\x1bOS"),
+            Key::F5 => Some(b"\x1b[15~"),
+            Key::F6 => Some(b"\x1b[17~"),
+            Key::F7 => Some(b"\x1b[18~"),
+            Key::F8 => Some(b"\x1b[19~"),
+            Key::F9 => Some(b"\x1b[20~"),
+            Key::F10 => Some(b"\x1b[21~"),
+            Key::F11 => Some(b"\x1b[23~"),
+            Key::F12 => Some(b"\x1b[24~"),
+            _ => None,
+        };
+
+        if let Some(seq) = seq {
+            self.session.write(seq);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ProfileForm {
+    original_name: Option<String>,
+    name: String,
+    group: String,
+    is_ssh: bool,
+    shell: String,
+    host: String,
+    port: String,
+    username: String,
+    use_key: bool,
+    key_path: String,
+    secret: String,
+    keepalive_secs: String,
+    local_forwards: String,
+    error: String,
+}
+
+impl ProfileForm {
+    fn new(is_ssh: bool) -> Self {
+        Self {
+            original_name: None,
+            name: String::new(),
+            group: String::new(),
+            is_ssh,
+            shell: String::new(),
+            host: String::new(),
+            port: "22".to_owned(),
+            username: String::new(),
+            use_key: false,
+            key_path: String::new(),
+            secret: String::new(),
+            keepalive_secs: profiles::default_keepalive().to_string(),
+            local_forwards: String::new(),
+            error: String::new(),
+        }
+    }
+
+    fn from_profile(profile: &Profile) -> Self {
+        let mut form = Self::new(profile.is_ssh());
+        form.original_name = Some(profile.name.clone());
+        form.name = profile.name.clone();
+        form.group = profile.group.clone().unwrap_or_default();
+        match &profile.kind {
+            SessionKind::Local { shell } => {
+                form.shell = shell.clone().unwrap_or_default();
+            }
+            SessionKind::Ssh {
+                host,
+                port,
+                username,
+                auth,
+                keepalive_secs,
+                local_forwards,
+            } => {
+                form.host = host.clone();
+                form.port = port.to_string();
+                form.username = username.clone();
+                form.keepalive_secs = keepalive_secs.to_string();
+                form.local_forwards = profiles::format_port_forwards(local_forwards);
+                match auth {
+                    AuthKind::Password => {
+                        form.use_key = false;
+                    }
+                    AuthKind::Key { path } => {
+                        form.use_key = true;
+                        form.key_path = path.clone();
+                    }
+                }
+            }
+        }
+        form
+    }
+
+    fn build_profile(&self) -> Result<(Profile, Option<String>), String> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err("名称不能为空".to_owned());
+        }
+        let kind = if self.is_ssh {
+            let host = self.host.trim();
+            if host.is_empty() {
+                return Err("主机不能为空".to_owned());
+            }
+            let username = self.username.trim();
+            if username.is_empty() {
+                return Err("用户名不能为空".to_owned());
+            }
+            let port: u16 = self
+                .port
+                .trim()
+                .parse()
+                .ok()
+                .filter(|port: &u16| *port > 0)
+                .ok_or_else(|| "端口必须是 1-65535 的数字".to_owned())?;
+            let auth = if self.use_key {
+                let path = self.key_path.trim();
+                if path.is_empty() {
+                    return Err("私钥路径不能为空".to_owned());
+                }
+                AuthKind::Key {
+                    path: path.to_owned(),
+                }
+            } else {
+                AuthKind::Password
+            };
+            let keepalive_secs: u64 = if self.keepalive_secs.trim().is_empty() {
+                profiles::default_keepalive()
+            } else {
+                self.keepalive_secs
+                    .trim()
+                    .parse()
+                    .map_err(|_| "心跳保活间隔必须是非负整数（秒）".to_owned())?
+            };
+            let local_forwards = profiles::parse_port_forwards(&self.local_forwards)?;
+            SessionKind::Ssh {
+                host: host.to_owned(),
+                port,
+                username: username.to_owned(),
+                auth,
+                keepalive_secs,
+                local_forwards,
+            }
+        } else {
+            let shell = self.shell.trim();
+            SessionKind::Local {
+                shell: if shell.is_empty() {
+                    None
+                } else {
+                    Some(shell.to_owned())
+                },
+            }
+        };
+        let secret = if self.secret.is_empty() {
+            None
+        } else {
+            Some(self.secret.clone())
+        };
+        let group_trimmed = self.group.trim();
+        let group = if group_trimmed.is_empty() {
+            None
+        } else {
+            Some(group_trimmed.to_owned())
+        };
+        Ok((
+            Profile {
+                name: name.to_owned(),
+                group,
+                kind,
+            },
+            secret,
+        ))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarTab {
+    Sessions,
+    Snippets,
+    Transcripts,
+}
+
+struct TranscriptExportForm {
+    title: String,
+    source: String,
+    dir: String,
+    format: TranscriptFormat,
+    lines: Vec<String>,
+    error: String,
+}
+
+struct TranscriptPreview {
+    title: String,
+    path: std::path::PathBuf,
+    content: String,
+}
+
+#[derive(Clone)]
+struct SnippetForm {
+    editing_index: Option<usize>,
+    name: String,
+    command: String,
+    auto_enter: bool,
+    error: String,
+}
+
+impl SnippetForm {
+    fn new() -> Self {
+        Self {
+            editing_index: None,
+            name: String::new(),
+            command: String::new(),
+            auto_enter: true,
+            error: String::new(),
+        }
+    }
+
+    fn from_snippet(index: usize, snippet: &Snippet) -> Self {
+        Self {
+            editing_index: Some(index),
+            name: snippet.name.clone(),
+            command: snippet.command.clone(),
+            auto_enter: snippet.auto_enter,
+            error: String::new(),
+        }
+    }
+}
+
+pub struct App {
+    profiles: Vec<Profile>,
+    snippets: Vec<Snippet>,
+    transcripts: Vec<TranscriptEntry>,
+    transcripts_loaded: bool,
+    tabs: Vec<Tab>,
+    active: usize,
+    sidebar_tab: SidebarTab,
+    profile_filter: String,
+    snippet_filter: String,
+    transcript_filter: String,
+    io_dialog_open: bool,
+    io_path: String,
+    export_form: Option<TranscriptExportForm>,
+    preview_transcript: Option<TranscriptPreview>,
+    pending_host_key: Option<HostKeyPrompt>,
+    settings: Settings,
+    settings_open: bool,
+    available_fonts: Vec<String>,
+    fonts_loaded: bool,
+    font_filter: String,
+    shell_draft: String,
+    transcript_dir_draft: String,
+    renaming_tab: Option<(u64, String, bool)>,
+    editing: Option<ProfileForm>,
+    editing_snippet: Option<SnippetForm>,
+    status: String,
+    clipboard: Option<arboard::Clipboard>,
+    ssh_tx: Sender<SshConnectMsg>,
+    ssh_rx: Receiver<SshConnectMsg>,
+    host_key_tx: Sender<HostKeyPrompt>,
+    host_key_rx: Receiver<HostKeyPrompt>,
+    sftp_tx: Sender<sftp::SftpMsg>,
+    sftp_rx: Receiver<sftp::SftpMsg>,
+    monitor_enabled: bool,
+    monitor_tx: Sender<MonitorMsg>,
+    monitor_rx: Receiver<MonitorMsg>,
+    next_tab_id: u64,
+    next_pane_id: u64,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, BoxError> {
+        let settings = settings::load_settings();
+        fonts::install(
+            &cc.egui_ctx,
+            settings.mono_font.as_deref(),
+            settings.cjk_font.as_deref(),
+        );
+        let active_theme = theme::by_id(&settings.theme_id);
+        UiPalette::from_theme(active_theme).apply(&cc.egui_ctx);
+        cc.egui_ctx
+            .options_mut(|options| options.zoom_with_keyboard = false);
+
+        let (ssh_tx, ssh_rx) = mpsc::channel();
+        let (host_key_tx, host_key_rx) = mpsc::channel();
+        let (sftp_tx, sftp_rx) = mpsc::channel();
+        let (monitor_tx, monitor_rx) = mpsc::channel();
+        let profiles = profiles::load_profiles();
+        let snippets = snippets::load_snippets();
+        let shell_draft = settings.default_shell.clone().unwrap_or_default();
+        let transcript_dir_draft = settings.transcript_dir.clone().unwrap_or_default();
+        let io_path = profiles::default_export_path()
+            .to_string_lossy()
+            .into_owned();
+
+        let mut app = Self {
+            profiles,
+            snippets,
+            transcripts: Vec::new(),
+            transcripts_loaded: false,
+            tabs: Vec::new(),
+            active: 0,
+            sidebar_tab: SidebarTab::Sessions,
+            profile_filter: String::new(),
+            snippet_filter: String::new(),
+            transcript_filter: String::new(),
+            io_dialog_open: false,
+            io_path,
+            export_form: None,
+            preview_transcript: None,
+            pending_host_key: None,
+            settings,
+            settings_open: false,
+            available_fonts: Vec::new(),
+            fonts_loaded: false,
+            font_filter: String::new(),
+            shell_draft,
+            transcript_dir_draft,
+            renaming_tab: None,
+            editing: None,
+            editing_snippet: None,
+            status: String::new(),
+            clipboard: None,
+            ssh_tx,
+            ssh_rx,
+            host_key_tx,
+            host_key_rx,
+            sftp_tx,
+            sftp_rx,
+            monitor_enabled: true,
+            monitor_tx,
+            monitor_rx,
+            next_tab_id: 1,
+            next_pane_id: 1,
+        };
+
+        let first = app
+            .profiles
+            .first()
+            .cloned()
+            .unwrap_or_else(|| profiles::default_profiles().into_iter().next().unwrap());
+        app.open_profile(&cc.egui_ctx, &first);
+        Ok(app)
+    }
+
+    fn current_theme(&self) -> &'static Theme {
+        theme::by_id(&self.settings.theme_id)
+    }
+
+    fn current_palette(&self) -> UiPalette {
+        UiPalette::from_theme(self.current_theme())
+    }
+
+    fn apply_visuals(&self, ctx: &egui::Context) {
+        self.current_palette().apply(ctx);
+    }
+
+    fn persist_settings(&mut self) {
+        self.settings.sanitize();
+        if let Err(err) = settings::save_settings(&self.settings) {
+            self.status = err;
+        }
+    }
+
+    fn open_settings(&mut self) {
+        self.settings_open = true;
+        self.shell_draft = self.settings.default_shell.clone().unwrap_or_default();
+        self.transcript_dir_draft = self.settings.transcript_dir.clone().unwrap_or_default();
+        if !self.fonts_loaded {
+            self.available_fonts = fonts::available_families();
+            self.fonts_loaded = true;
+        }
+    }
+
+    fn refresh_transcripts(&mut self) {
+        let dir = transcript::resolve_transcript_dir(self.settings.transcript_dir.as_deref());
+        self.transcripts = transcript::list_transcripts(&dir);
+        self.transcripts_loaded = true;
+    }
+
+    fn open_export_transcript(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            self.status = "当前没有可导出的终端窗格".to_owned();
+            return;
+        };
+        let Some(view) = tab.active_terminal_ref() else {
+            self.status = "当前窗格尚未连接到终端".to_owned();
+            return;
+        };
+        let lines = match view.session.term.lock() {
+            Ok(term) => transcript::extract_lines(&term),
+            Err(_) => {
+                self.status = "无法读取终端缓冲区".to_owned();
+                return;
+            }
+        };
+        let dir = transcript::resolve_transcript_dir(self.settings.transcript_dir.as_deref());
+        let source = if view.session.ssh_handle().is_some() {
+            format!("SSH · {}", tab.title)
+        } else {
+            format!("本地 · {}", tab.title)
+        };
+        self.export_form = Some(TranscriptExportForm {
+            title: tab.title.clone(),
+            source,
+            dir: dir.to_string_lossy().into_owned(),
+            format: TranscriptFormat::Markdown,
+            lines,
+            error: String::new(),
+        });
+    }
+
+    fn open_default_local(&mut self, ctx: &egui::Context) {
+        let profile = Profile {
+            name: "本地终端".to_owned(),
+            group: None,
+            kind: SessionKind::Local {
+                shell: self.settings.default_shell.clone(),
+            },
+        };
+        self.open_profile(ctx, &profile);
+    }
+
+    fn apply_default_font_size_to_all_panes(&mut self) {
+        let size = self.settings.font_size;
+        for tab in &mut self.tabs {
+            for pane in &mut tab.panes {
+                if let PaneState::Terminal(view) = &mut pane.state {
+                    view.font_size = size;
+                }
+            }
+        }
+    }
+
+    fn alloc_pane_id(&mut self) -> u64 {
+        let id = self.next_pane_id;
+        self.next_pane_id += 1;
+        id
+    }
+
+    fn open_profile(&mut self, ctx: &egui::Context, profile: &Profile) {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let pane_id = self.alloc_pane_id();
+        let default_font_size = self.settings.font_size;
+
+        match &profile.kind {
+            SessionKind::Local { shell } => {
+                let state = match Session::spawn_local(ctx, 80, 24, shell.as_deref()) {
+                    Ok(session) => PaneState::Terminal(Box::new(TerminalView::new(
+                        session,
+                        pane_id,
+                        default_font_size,
+                    ))),
+                    Err(error) => PaneState::Failed {
+                        error: format!("启动本地终端失败: {error}"),
+                    },
+                };
+                self.tabs.push(Tab::single(id, profile.name.clone(), pane_id, state));
+                self.active = self.tabs.len() - 1;
+            }
+            SessionKind::Ssh {
+                host,
+                port,
+                username,
+                auth,
+                keepalive_secs,
+                local_forwards,
+            } => {
+                let secret = profiles::load_secret(&profile.name);
+                if matches!(auth, AuthKind::Password) && secret.is_none() {
+                    let state = PaneState::Failed {
+                        error: "这个会话还没有保存密码，请先在左侧“会话”中编辑它并填写密码。".to_owned(),
+                    };
+                    self.tabs.push(Tab::single(id, profile.name.clone(), pane_id, state));
+                    self.active = self.tabs.len() - 1;
+                    return;
+                }
+                let state = PaneState::Connecting {
+                    detail: format!("{username}@{host}:{port}"),
+                };
+                self.tabs.push(Tab::single(id, profile.name.clone(), pane_id, state));
+                self.active = self.tabs.len() - 1;
+
+                let ctx2 = ctx.clone();
+                let tx = self.ssh_tx.clone();
+                let hk_tx = self.host_key_tx.clone();
+                let host = host.clone();
+                let port = *port;
+                let username = username.clone();
+                let auth = auth.clone();
+                let keepalive_secs = *keepalive_secs;
+                let local_forwards = local_forwards.clone();
+                crate::session::runtime().spawn(async move {
+                    let result = Session::spawn_ssh(
+                        ctx2.clone(),
+                        80,
+                        24,
+                        &host,
+                        port,
+                        &username,
+                        auth,
+                        secret,
+                        keepalive_secs,
+                        local_forwards,
+                        hk_tx,
+                    )
+                    .await;
+                    let _ = tx.send(SshConnectMsg {
+                        tab_id: id,
+                        pane_id,
+                        result,
+                    });
+                    ctx2.request_repaint();
+                });
+            }
+        }
+    }
+
+    fn split_pane(&mut self, ctx: &egui::Context, tab_idx: usize, target_pane: u64, dir: SplitDir) {
+        let new_pane_id = self.alloc_pane_id();
+        let split_id = self.alloc_pane_id();
+        let shell = self.settings.default_shell.clone();
+        let default_font_size = self.settings.font_size;
+        let state = match Session::spawn_local(ctx, 80, 24, shell.as_deref()) {
+            Ok(session) => PaneState::Terminal(Box::new(TerminalView::new(
+                session,
+                new_pane_id,
+                default_font_size,
+            ))),
+            Err(error) => PaneState::Failed {
+                error: format!("启动本地终端失败: {error}"),
+            },
+        };
+        if let Some(tab) = self.tabs.get_mut(tab_idx)
+            && tab.layout.split_leaf(target_pane, new_pane_id, split_id, dir) {
+                tab.panes.push(Pane {
+                    id: new_pane_id,
+                    state,
+                });
+                tab.active_pane = new_pane_id;
+                tab.focus_active();
+            }
+    }
+
+    fn split_active_pane(&mut self, ctx: &egui::Context, dir: SplitDir) {
+        let active = self.active;
+        let Some(target_pane) = self.tabs.get(active).map(|tab| tab.active_pane) else {
+            return;
+        };
+        self.split_pane(ctx, active, target_pane, dir);
+    }
+
+    fn close_pane(&mut self, tab_idx: usize, pane_id: u64) {
+        let remove_whole_tab = if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            tab.panes.retain(|p| p.id != pane_id);
+            let old_layout = std::mem::replace(&mut tab.layout, PaneNode::Leaf(0));
+            match old_layout.remove_leaf(pane_id) {
+                Some(new_layout) => {
+                    tab.layout = new_layout;
+                    if tab.active_pane == pane_id {
+                        tab.active_pane = tab.layout.first_leaf();
+                    }
+                    tab.focus_active();
+                    false
+                }
+                None => true,
+            }
+        } else {
+            false
+        };
+        if remove_whole_tab {
+            self.close_tab(tab_idx);
+        }
+    }
+
+    fn switch_tab(&mut self, index: usize) {
+        if index < self.tabs.len() {
+            self.active = index;
+            if let Some(tab) = self.tabs.get_mut(index) {
+                tab.focus_active();
+            }
+        }
+    }
+
+    fn cycle_tab(&mut self, delta: isize) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        let len = self.tabs.len() as isize;
+        let next = (self.active as isize + delta).rem_euclid(len) as usize;
+        self.switch_tab(next);
+    }
+
+    fn drain_messages(&mut self, ctx: &egui::Context) {
+        let default_font_size = self.settings.font_size;
+        while let Ok(message) = self.ssh_rx.try_recv() {
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == message.tab_id)
+                && let Some(pane) = tab.panes.iter_mut().find(|p| p.id == message.pane_id) {
+                    match message.result {
+                        Ok(session) => {
+                            if !session.forward_notes.is_empty() {
+                                self.status = session.forward_notes.join(" | ");
+                            }
+                            if self.monitor_enabled && tab.monitor.is_none()
+                                && let Some(handle) = session.ssh_handle() {
+                                    tab.monitor = Some(TabMonitor::start(
+                                        handle,
+                                        tab.id,
+                                        self.monitor_tx.clone(),
+                                        ctx.clone(),
+                                    ));
+                                }
+                            let view = TerminalView::new(session, pane.id, default_font_size);
+                            pane.state = PaneState::Terminal(Box::new(view));
+                        }
+                        Err(error) => {
+                            pane.state = PaneState::Failed { error };
+                        }
+                    }
+                }
+        }
+        if self.pending_host_key.is_none()
+            && let Ok(prompt) = self.host_key_rx.try_recv() {
+                self.pending_host_key = Some(prompt);
+            }
+        while let Ok(message) = self.sftp_rx.try_recv() {
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == message.tab_id)
+                && let Some(panel) = tab.sftp.as_mut() {
+                    panel.handle_event(message.event);
+                }
+        }
+        while let Ok(message) = self.monitor_rx.try_recv() {
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == message.tab_id)
+                && let Some(mon) = tab.monitor.as_mut() {
+                    mon.stats = Some(message.stats);
+                }
+        }
+    }
+
+    fn show_tabs_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, palette: &UiPalette) {
+        let mut switch_to: Option<usize> = None;
+        let mut close: Option<usize> = None;
+        let mut close_others: Option<usize> = None;
+        let mut start_rename: Option<(u64, String)> = None;
+        let mut commit_rename: Option<(u64, String)> = None;
+        let mut cancel_rename = false;
+        let mut split_tab: Option<(usize, SplitDir)> = None;
+        let mut new_local = false;
+        let mut toggle_sftp = false;
+        let active = self.active;
+        let has_active_tab = self.tabs.get(active).is_some();
+        let can_sftp = self
+            .tabs
+            .get(active)
+            .is_some_and(|tab| tab.ssh_handle().is_some());
+        let sftp_open = self
+            .tabs
+            .get(active)
+            .and_then(|tab| tab.sftp.as_ref())
+            .map(|panel| panel.open)
+            .unwrap_or(false);
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+
+        // Partition the titlebar into 3 non-overlapping explicit zones so adding many tabs
+        // can NEVER push window controls off-screen or break drag hit-testing.
+        let full = ui.max_rect();
+        let is_macos = cfg!(target_os = "macos");
+        let traffic_lights_pad = if is_macos { 74.0 } else { 0.0 };
+        let left_w = 40.0;
+        let right_w = if is_macos { 96.0 } else { 204.0 };
+        let left_rect = Rect::from_min_max(
+            Pos2::new(full.min.x + traffic_lights_pad, full.min.y),
+            Pos2::new((full.min.x + traffic_lights_pad + left_w).min(full.max.x), full.max.y),
+        );
+        let right_rect = Rect::from_min_max(
+            Pos2::new((full.max.x - right_w).max(left_rect.max.x), full.min.y),
+            full.max,
+        );
+        let mid_rect = Rect::from_min_max(
+            Pos2::new(left_rect.max.x + 2.0, full.min.y),
+            Pos2::new((right_rect.min.x - 4.0).max(left_rect.max.x + 2.0), full.max.y),
+        );
+
+        // 1) Left brand icon (toggle sidebar)
+        let brand_resp = ui.interact(
+            left_rect,
+            egui::Id::unique("titlebar_brand_btn"),
+            Sense::click(),
+        );
+        if brand_resp.hovered() {
+            ui.painter().rect_filled(
+                left_rect.shrink2(vec2(4.0, 4.0)),
+                CornerRadius::same(6),
+                palette.hover_bg,
+            );
+        }
+        ui_style::paint_icon(
+            ui.painter(),
+            Rect::from_center_size(left_rect.center(), vec2(16.0, 16.0)),
+            Icon::Terminal,
+            palette.accent,
+        );
+        if brand_resp
+            .on_hover_text("展开 / 收起侧边栏")
+            .clicked()
+        {
+            self.settings.sidebar_open = !self.settings.sidebar_open;
+            self.persist_settings();
+        }
+
+        // 2) Middle zone: horizontally scrollable tabs + '+' button + blank drag area
+        let mut mid_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(mid_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        mid_ui.set_clip_rect(mid_rect);
+        mid_ui.spacing_mut().item_spacing.x = 3.0;
+
+        let plus_reserve = 34.0;
+        let tabs_max_w = (mid_rect.width() - plus_reserve).max(40.0);
+
+        let mut tabs_end_x = mid_rect.min.x;
+        egui::ScrollArea::horizontal()
+            .id_salt("tabs_scroll_area")
+            .max_width(tabs_max_w)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(&mut mid_ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    for (index, tab) in self.tabs.iter().enumerate() {
+                        let is_active = index == active;
+                        let is_renaming = self
+                            .renaming_tab
+                            .as_ref()
+                            .is_some_and(|(id, _, _)| *id == tab.id);
+
+                        let (tab_icon, icon_color) = match tab.active_pane_ref().map(|p| &p.state) {
+                            Some(PaneState::Connecting { .. }) => (Icon::Server, palette.warning),
+                            Some(PaneState::Failed { .. }) => (Icon::Server, palette.danger),
+                            Some(PaneState::Terminal(view)) if view.session.ssh_handle().is_some() => (
+                                Icon::Server,
+                                if is_active {
+                                    palette.accent
+                                } else {
+                                    palette.text_muted
+                                },
+                            ),
+                            _ => (
+                                Icon::Terminal,
+                                if is_active {
+                                    palette.success
+                                } else {
+                                    palette.text_muted
+                                },
+                            ),
+                        };
+
+                        if is_renaming {
+                            if let Some((ren_id, draft, focus_needed)) = self.renaming_tab.as_mut()
+                            {
+                                let edit = ui.add(
+                                    TextEdit::singleline(draft)
+                                        .desired_width(120.0)
+                                        .margin(egui::Margin::symmetric(6, 3)),
+                                );
+                                if *focus_needed {
+                                    edit.request_focus();
+                                    *focus_needed = false;
+                                }
+                                let focused_or_lost = edit.has_focus() || edit.lost_focus();
+                                let enter =
+                                    focused_or_lost && ui.input(|i| i.key_pressed(Key::Enter));
+                                let esc =
+                                    focused_or_lost && ui.input(|i| i.key_pressed(Key::Escape));
+                                if esc {
+                                    cancel_rename = true;
+                                } else if enter || edit.lost_focus() {
+                                    commit_rename = Some((*ren_id, draft.clone()));
+                                }
+                            }
+                            continue;
+                        }
+
+                        let pane_count = tab.layout.leaf_count();
+                        let title_display = if pane_count > 1 {
+                            format!("{} ({pane_count})", tab.title)
+                        } else {
+                            tab.title.clone()
+                        };
+
+                        let galley = ui.painter().layout_no_wrap(
+                            title_display,
+                            FontId::proportional(12.0),
+                            if is_active {
+                                palette.text_primary
+                            } else {
+                                palette.text_secondary
+                            },
+                        );
+                        let tab_w = (galley.size().x + 54.0).clamp(96.0, 210.0);
+                        let tab_h = 30.0;
+                        let (tab_rect, _) =
+                            ui.allocate_exact_size(vec2(tab_w, tab_h), Sense::hover());
+
+                        let close_rect = Rect::from_center_size(
+                            Pos2::new(tab_rect.max.x - 14.0, tab_rect.center().y),
+                            vec2(16.0, 16.0),
+                        );
+                        let click_rect = Rect::from_min_max(
+                            tab_rect.min,
+                            Pos2::new(close_rect.min.x - 2.0, tab_rect.max.y),
+                        );
+
+                        let tab_resp = ui
+                            .interact(
+                                click_rect,
+                                egui::Id::unique(("tab_item", tab.id)),
+                                Sense::click(),
+                            )
+                            .on_hover_text("双击重命名 · 右键更多 · 中键关闭");
+                        let close_resp = ui.interact(
+                            close_rect,
+                            egui::Id::unique(("tab_close", tab.id)),
+                            Sense::click(),
+                        );
+
+                        let tab_hovered = tab_resp.hovered() || close_resp.hovered();
+                        let tab_fill = if is_active {
+                            palette.canvas_bg
+                        } else if tab_hovered {
+                            palette.hover_bg
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let corner = CornerRadius {
+                            nw: 7,
+                            ne: 7,
+                            sw: if is_active { 0 } else { 7 },
+                            se: if is_active { 0 } else { 7 },
+                        };
+                        if tab_fill != Color32::TRANSPARENT {
+                            ui.painter().rect_filled(tab_rect, corner, tab_fill);
+                        }
+                        if is_active {
+                            ui.painter().rect_stroke(
+                                tab_rect,
+                                corner,
+                                Stroke::new(1.0, palette.border_subtle),
+                                egui::StrokeKind::Inside,
+                            );
+                            let top_bar = Rect::from_min_max(
+                                Pos2::new(tab_rect.min.x + 8.0, tab_rect.min.y),
+                                Pos2::new(tab_rect.max.x - 8.0, tab_rect.min.y + 2.0),
+                            );
+                            ui.painter().rect_filled(
+                                top_bar,
+                                CornerRadius::same(1),
+                                palette.accent,
+                            );
+                        }
+
+                        // Icon
+                        let icon_rect = Rect::from_center_size(
+                            Pos2::new(tab_rect.min.x + 15.0, tab_rect.center().y),
+                            vec2(13.0, 13.0),
+                        );
+                        ui_style::paint_icon(ui.painter(), icon_rect, tab_icon, icon_color);
+
+                        // Clipped title text
+                        let text_clip = Rect::from_min_max(
+                            Pos2::new(tab_rect.min.x + 26.0, tab_rect.min.y),
+                            Pos2::new(close_rect.min.x - 4.0, tab_rect.max.y),
+                        );
+                        let text_pos = Pos2::new(
+                            text_clip.min.x,
+                            tab_rect.center().y - galley.size().y * 0.5,
+                        );
+                        ui.painter().with_clip_rect(text_clip).galley(
+                            text_pos,
+                            galley,
+                            palette.text_primary,
+                        );
+
+                        // Close '×' button (always visible on active tab or when hovered)
+                        if is_active || tab_hovered {
+                            if close_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    close_rect,
+                                    CornerRadius::same(4),
+                                    palette.active_bg,
+                                );
+                            }
+                            let close_color = if close_resp.hovered() {
+                                palette.text_primary
+                            } else {
+                                palette.text_muted
+                            };
+                            ui_style::paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(close_rect.center(), vec2(8.5, 8.5)),
+                                Icon::Close,
+                                close_color,
+                            );
+                        }
+
+                        if close_resp.clicked() || tab_resp.middle_clicked() {
+                            close = Some(index);
+                        } else if tab_resp.double_clicked() {
+                            start_rename = Some((tab.id, tab.title.clone()));
+                        } else if tab_resp.clicked() && !is_active {
+                            switch_to = Some(index);
+                        }
+
+                        tab_resp.context_menu(|ui| {
+                            if ui.button("重命名").clicked() {
+                                start_rename = Some((tab.id, tab.title.clone()));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("向右分屏 (Ctrl+Shift+D)").clicked() {
+                                split_tab = Some((index, SplitDir::Horizontal));
+                                ui.close();
+                            }
+                            if ui.button("向下分屏 (Ctrl+Shift+E)").clicked() {
+                                split_tab = Some((index, SplitDir::Vertical));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("关闭标签页").clicked() {
+                                close = Some(index);
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.tabs.len() > 1,
+                                    egui::Button::new("关闭其他标签页"),
+                                )
+                                .clicked()
+                            {
+                                close_others = Some(index);
+                                ui.close();
+                            }
+                        });
+                    }
+                    tabs_end_x = ui.min_rect().max.x;
+                });
+            });
+
+        // '+' new local terminal button right after tabs
+        let plus_resp = ui_style::icon_button(
+            &mut mid_ui,
+            palette,
+            Icon::Plus,
+            26.0,
+            false,
+            false,
+            "新建本地终端 (Ctrl+Shift+T)",
+        );
+        if plus_resp.clicked() {
+            new_local = true;
+        }
+        let drag_start_x = plus_resp.rect.max.x.max(tabs_end_x) + 6.0;
+        let drag_rect = Rect::from_min_max(
+            Pos2::new(drag_start_x, full.min.y + 4.0),
+            Pos2::new(mid_rect.max.x, full.max.y),
+        );
+        if drag_rect.width() > 10.0 {
+            let drag_resp = mid_ui.interact(
+                drag_rect,
+                egui::Id::unique("titlebar_drag_area"),
+                Sense::click_and_drag(),
+            );
+            if drag_resp.double_clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+            } else if drag_resp.drag_started_by(PointerButton::Primary) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+        }
+
+        // 3) Right fixed zone: split icons + SFTP + (non-macOS window controls)
+        let mut right_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(right_rect)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        right_ui.spacing_mut().item_spacing.x = 2.0;
+
+        if !is_macos {
+            if ui_style::icon_button(&mut right_ui, palette, Icon::Close, 30.0, false, true, "关闭")
+                .clicked()
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            if ui_style::icon_button(
+                &mut right_ui,
+                palette,
+                if is_maximized {
+                    Icon::Restore
+                } else {
+                    Icon::Maximize
+                },
+                30.0,
+                false,
+                false,
+                if is_maximized { "还原" } else { "最大化" },
+            )
+            .clicked()
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+            }
+            if ui_style::icon_button(
+                &mut right_ui,
+                palette,
+                Icon::Minimize,
+                30.0,
+                false,
+                false,
+                "最小化",
+            )
+            .clicked()
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+
+            right_ui.add_space(4.0);
+            ui_style::toolbar_divider(&mut right_ui, palette);
+            right_ui.add_space(4.0);
+        }
+
+        right_ui.add_enabled_ui(can_sftp, |ui| {
+            if ui_style::icon_button(
+                ui,
+                palette,
+                Icon::Folder,
+                26.0,
+                sftp_open,
+                false,
+                "SFTP 文件面板（仅 SSH 会话可用）",
+            )
+            .clicked()
+            {
+                toggle_sftp = true;
+            }
+        });
+        right_ui.add_enabled_ui(has_active_tab, |ui| {
+            if ui_style::icon_button(
+                ui,
+                palette,
+                Icon::SplitV,
+                26.0,
+                false,
+                false,
+                "向下分屏 (Ctrl+Shift+E)",
+            )
+            .clicked()
+            {
+                split_tab = Some((active, SplitDir::Vertical));
+            }
+            if ui_style::icon_button(
+                ui,
+                palette,
+                Icon::SplitH,
+                26.0,
+                false,
+                false,
+                "向右分屏 (Ctrl+Shift+D)",
+            )
+            .clicked()
+            {
+                split_tab = Some((active, SplitDir::Horizontal));
+            }
+        });
+
+        if new_local {
+            self.open_default_local(ctx);
+        }
+        if cancel_rename {
+            self.renaming_tab = None;
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.focus_active();
+            }
+        }
+        if let Some((tab_id, new_title)) = commit_rename {
+            let trimmed = new_title.trim();
+            if !trimmed.is_empty()
+                && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.title = trimmed.to_owned();
+                }
+            self.renaming_tab = None;
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.focus_active();
+            }
+        }
+        if let Some((tab_id, current_title)) = start_rename {
+            self.renaming_tab = Some((tab_id, current_title, true));
+        }
+        if let Some(index) = switch_to {
+            self.switch_tab(index);
+        }
+        if let Some((tab_idx, dir)) = split_tab {
+            self.switch_tab(tab_idx);
+            self.split_active_pane(ctx, dir);
+        }
+        if let Some(keep_idx) = close_others
+            && keep_idx < self.tabs.len() {
+                let keep_id = self.tabs[keep_idx].id;
+                self.tabs.retain(|t| t.id == keep_id);
+                self.active = 0;
+                if let Some(tab) = self.tabs.get_mut(0) {
+                    tab.focus_active();
+                }
+            }
+        if let Some(index) = close {
+            self.close_tab(index);
+        }
+        if toggle_sftp {
+            self.toggle_sftp(ctx);
+        }
+    }
+
+    fn show_activity_bar(&mut self, ui: &mut egui::Ui, palette: &UiPalette) {
+        ui.vertical_centered(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.add_space(4.0);
+
+            let items = [
+                (SidebarTab::Sessions, Icon::Server, "会话管理"),
+                (SidebarTab::Snippets, Icon::Bolt, "命令片段"),
+                (SidebarTab::Transcripts, Icon::History, "历史沉淀记录"),
+            ];
+            for (kind, icon, tip) in items {
+                let active = self.settings.sidebar_open && self.sidebar_tab == kind;
+                if ui_style::activity_button(ui, palette, icon, active, tip).clicked() {
+                    if active {
+                        self.settings.sidebar_open = false;
+                        self.persist_settings();
+                    } else {
+                        self.sidebar_tab = kind;
+                        if !self.settings.sidebar_open {
+                            self.settings.sidebar_open = true;
+                            self.persist_settings();
+                        }
+                        if kind == SidebarTab::Transcripts && !self.transcripts_loaded {
+                            self.refresh_transcripts();
+                        }
+                    }
+                }
+            }
+
+            ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                ui.add_space(6.0);
+                if ui_style::activity_button(
+                    ui,
+                    palette,
+                    Icon::Settings,
+                    self.settings_open,
+                    "设置 (Ctrl+,)",
+                )
+                .clicked()
+                {
+                    if self.settings_open {
+                        self.settings_open = false;
+                    } else {
+                        self.open_settings();
+                    }
+                }
+            });
+        });
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let removed_id = self.tabs[index].id;
+        if self
+            .renaming_tab
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id == removed_id)
+        {
+            self.renaming_tab = None;
+        }
+        self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            self.active = 0;
+            return;
+        }
+        if index < self.active {
+            self.active -= 1;
+        } else if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.focus_active();
+        }
+    }
+
+    fn toggle_sftp(&mut self, ctx: &egui::Context) {
+        let tx = self.sftp_tx.clone();
+        let active = self.active;
+        let Some(tab) = self.tabs.get_mut(active) else {
+            return;
+        };
+        let Some(handle) = tab.ssh_handle() else {
+            return;
+        };
+        match &mut tab.sftp {
+            Some(panel) => {
+                panel.open = !panel.open;
+            }
+            None => {
+                tab.sftp = Some(SftpPanel::new());
+                sftp::spawn_connect(handle, tab.id, tx, ctx.clone());
+            }
+        }
+    }
+
+    fn show_sidebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, palette: &UiPalette) {
+        match self.sidebar_tab {
+            SidebarTab::Sessions => self.show_sessions_sidebar(ui, ctx, palette),
+            SidebarTab::Snippets => self.show_snippets_sidebar(ui, palette),
+            SidebarTab::Transcripts => self.show_transcripts_sidebar(ui, ctx, palette),
+        }
+    }
+
+    fn show_sessions_sidebar(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &UiPalette,
+    ) {
+        enum Action {
+            Connect(usize),
+            Edit(usize),
+            Delete(usize),
+            NewLocal,
+            NewSsh,
+            OpenIo,
+        }
+        let mut action: Option<Action> = None;
+
+        // Clean header with icon actions
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("会话")
+                    .size(12.5)
+                    .strong()
+                    .color(palette.text_primary),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if ui_style::icon_button(
+                    ui,
+                    palette,
+                    Icon::ImportExport,
+                    24.0,
+                    false,
+                    false,
+                    "导入 / 导出连接配置 (~/.ssh/config)",
+                )
+                .clicked()
+                {
+                    action = Some(Action::OpenIo);
+                }
+                if ui_style::icon_button(
+                    ui,
+                    palette,
+                    Icon::Terminal,
+                    24.0,
+                    false,
+                    false,
+                    "新建本地终端会话",
+                )
+                .clicked()
+                {
+                    action = Some(Action::NewLocal);
+                }
+                if ui_style::icon_button(
+                    ui,
+                    palette,
+                    Icon::Plus,
+                    24.0,
+                    false,
+                    false,
+                    "新建 SSH 会话",
+                )
+                .clicked()
+                {
+                    action = Some(Action::NewSsh);
+                }
+            });
+        });
+        ui.add_space(4.0);
+
+        // Search box with crisp search icon
+        egui::Frame::NONE
+            .fill(palette.input_bg)
+            .stroke(Stroke::new(1.0, palette.border_subtle))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(7, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let (ic_r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                    ui_style::paint_icon(ui.painter(), ic_r, Icon::Search, palette.text_muted);
+                    let clear_w = if self.profile_filter.is_empty() {
+                        0.0
+                    } else {
+                        18.0
+                    };
+                    ui.add(
+                        TextEdit::singleline(&mut self.profile_filter)
+                            .frame(egui::Frame::NONE)
+                            .desired_width((ui.available_width() - clear_w).max(60.0))
+                            .hint_text(
+                                RichText::new("搜索主机或分组…")
+                                    .size(12.0)
+                                    .color(palette.text_muted),
+                            ),
+                    );
+                    if !self.profile_filter.is_empty()
+                        && ui_style::icon_button(ui, palette, Icon::Close, 16.0, false, false, "清除")
+                            .clicked()
+                    {
+                        self.profile_filter.clear();
+                    }
+                });
+            });
+        ui.add_space(6.0);
+
+        let filter_lower = self.profile_filter.trim().to_lowercase();
+        let mut groups: std::collections::BTreeMap<String, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (index, profile) in self.profiles.iter().enumerate() {
+            if profile.matches_filter(&filter_lower) {
+                groups
+                    .entry(profile.group_label().to_owned())
+                    .or_default()
+                    .push(index);
+            }
+        }
+
+        let show_group_headers = groups.len() > 1 || groups.keys().any(|k| k != "未分组");
+        egui::ScrollArea::vertical()
+            .id_salt("sessions_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if groups.is_empty() {
+                    ui.add_space(20.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("没有匹配的会话")
+                                .size(12.0)
+                                .color(palette.text_muted),
+                        );
+                    });
+                    return;
+                }
+                for (group_name, indices) in &groups {
+                    let render_items = |ui: &mut egui::Ui, action: &mut Option<Action>| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for &index in indices {
+                            let profile = &self.profiles[index];
+                            let row_id = ui.make_persistent_id(("session_row", index));
+                            let row_width = ui.available_width();
+                            let (row_rect, _) =
+                                ui.allocate_exact_size(vec2(row_width, 40.0), Sense::hover());
+                            let pointer_in_row = ui.rect_contains_pointer(row_rect);
+                            if pointer_in_row {
+                                ui.painter().rect_filled(
+                                    row_rect,
+                                    CornerRadius::same(6),
+                                    palette.hover_bg,
+                                );
+                            }
+
+                            // Click area (exclude right action icons when hovered)
+                            let click_rect = if pointer_in_row {
+                                Rect::from_min_max(
+                                    row_rect.min,
+                                    Pos2::new((row_rect.max.x - 72.0).max(row_rect.min.x), row_rect.max.y),
+                                )
+                            } else {
+                                row_rect
+                            };
+                            let row_resp = ui.interact(click_rect, row_id, Sense::click());
+                            if row_resp.double_clicked() {
+                                *action = Some(Action::Connect(index));
+                            }
+                            row_resp.context_menu(|ui| {
+                                if ui.button("连接").clicked() {
+                                    *action = Some(Action::Connect(index));
+                                    ui.close();
+                                }
+                                if ui.button("编辑").clicked() {
+                                    *action = Some(Action::Edit(index));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("删除").clicked() {
+                                    *action = Some(Action::Delete(index));
+                                    ui.close();
+                                }
+                            });
+
+                            // Leading icon
+                            let icon_rect = Rect::from_center_size(
+                                Pos2::new(row_rect.min.x + 16.0, row_rect.center().y),
+                                vec2(14.0, 14.0),
+                            );
+                            let (ic, ic_col) = if profile.is_ssh() {
+                                (Icon::Server, palette.accent)
+                            } else {
+                                (Icon::Terminal, palette.success)
+                            };
+                            ui_style::paint_icon(ui.painter(), icon_rect, ic, ic_col);
+
+                            // Two-line crisp text
+                            let text_right = if pointer_in_row {
+                                row_rect.max.x - 74.0
+                            } else {
+                                row_rect.max.x - 8.0
+                            };
+                            let text_rect = Rect::from_min_max(
+                                Pos2::new(row_rect.min.x + 30.0, row_rect.min.y + 4.0),
+                                Pos2::new(text_right.max(row_rect.min.x + 40.0), row_rect.max.y - 4.0),
+                            );
+                            let mut text_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(text_rect)
+                                    .layout(Layout::top_down(Align::LEFT)),
+                            );
+                            text_ui.spacing_mut().item_spacing.y = 0.0;
+                            text_ui.add(
+                                egui::Label::new(
+                                    RichText::new(&profile.name)
+                                        .size(12.5)
+                                        .color(palette.text_primary),
+                                )
+                                .truncate(),
+                            );
+                            text_ui.add(
+                                egui::Label::new(
+                                    RichText::new(profile.summary())
+                                        .size(10.5)
+                                        .color(palette.text_muted),
+                                )
+                                .truncate(),
+                            );
+
+                            // Hover-only compact icon actions
+                            if pointer_in_row {
+                                let act_rect = Rect::from_min_max(
+                                    Pos2::new(row_rect.max.x - 72.0, row_rect.min.y),
+                                    Pos2::new(row_rect.max.x - 4.0, row_rect.max.y),
+                                );
+                                let mut act_ui = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(act_rect)
+                                        .layout(Layout::right_to_left(Align::Center)),
+                                );
+                                act_ui.spacing_mut().item_spacing.x = 1.0;
+                                if ui_style::icon_button(
+                                    &mut act_ui,
+                                    palette,
+                                    Icon::Trash,
+                                    21.0,
+                                    false,
+                                    true,
+                                    "删除",
+                                )
+                                .clicked()
+                                {
+                                    *action = Some(Action::Delete(index));
+                                }
+                                if ui_style::icon_button(
+                                    &mut act_ui,
+                                    palette,
+                                    Icon::Edit,
+                                    21.0,
+                                    false,
+                                    false,
+                                    "编辑",
+                                )
+                                .clicked()
+                                {
+                                    *action = Some(Action::Edit(index));
+                                }
+                                if ui_style::icon_button(
+                                    &mut act_ui,
+                                    palette,
+                                    Icon::Play,
+                                    21.0,
+                                    false,
+                                    false,
+                                    "连接",
+                                )
+                                .clicked()
+                                {
+                                    *action = Some(Action::Connect(index));
+                                }
+                            }
+                        }
+                    };
+
+                    if show_group_headers {
+                        egui::CollapsingHeader::new(
+                            RichText::new(format!("{group_name} ({})", indices.len()))
+                                .size(11.0)
+                                .color(palette.text_muted),
+                        )
+                        .id_salt(("session_group", group_name))
+                        .default_open(true)
+                        .show(ui, |ui| render_items(ui, &mut action));
+                    } else {
+                        render_items(ui, &mut action);
+                    }
+                }
+            });
+
+        match action {
+            Some(Action::Connect(index)) => {
+                if let Some(profile) = self.profiles.get(index).cloned() {
+                    self.open_profile(ctx, &profile);
+                }
+            }
+            Some(Action::Edit(index)) => {
+                if let Some(profile) = self.profiles.get(index) {
+                    self.editing = Some(ProfileForm::from_profile(profile));
+                }
+            }
+            Some(Action::Delete(index)) => {
+                if index < self.profiles.len() {
+                    let name = self.profiles.remove(index).name;
+                    profiles::delete_secret(&name);
+                    self.status = match profiles::save_profiles(&self.profiles) {
+                        Ok(()) => format!("已删除会话 {name}"),
+                        Err(error) => error,
+                    };
+                }
+            }
+            Some(Action::NewLocal) => {
+                self.editing = Some(ProfileForm::new(false));
+            }
+            Some(Action::NewSsh) => {
+                self.editing = Some(ProfileForm::new(true));
+            }
+            Some(Action::OpenIo) => {
+                self.io_dialog_open = true;
+            }
+            None => {}
+        }
+    }
+
+    fn show_snippets_sidebar(&mut self, ui: &mut egui::Ui, palette: &UiPalette) {
+        enum Action {
+            Run(usize),
+            Edit(usize),
+            Delete(usize),
+            New,
+        }
+        let mut action: Option<Action> = None;
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("命令片段")
+                    .size(12.5)
+                    .strong()
+                    .color(palette.text_primary),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui_style::icon_button(ui, palette, Icon::Plus, 24.0, false, false, "新建命令片段")
+                    .clicked()
+                {
+                    action = Some(Action::New);
+                }
+            });
+        });
+        ui.add_space(4.0);
+
+        egui::Frame::NONE
+            .fill(palette.input_bg)
+            .stroke(Stroke::new(1.0, palette.border_subtle))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(7, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let (ic_r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                    ui_style::paint_icon(ui.painter(), ic_r, Icon::Search, palette.text_muted);
+                    let clear_w = if self.snippet_filter.is_empty() {
+                        0.0
+                    } else {
+                        18.0
+                    };
+                    ui.add(
+                        TextEdit::singleline(&mut self.snippet_filter)
+                            .frame(egui::Frame::NONE)
+                            .desired_width((ui.available_width() - clear_w).max(60.0))
+                            .hint_text(
+                                RichText::new("搜索命令片段…")
+                                    .size(12.0)
+                                    .color(palette.text_muted),
+                            ),
+                    );
+                    if !self.snippet_filter.is_empty()
+                        && ui_style::icon_button(ui, palette, Icon::Close, 16.0, false, false, "清除")
+                            .clicked()
+                    {
+                        self.snippet_filter.clear();
+                    }
+                });
+            });
+        ui.add_space(6.0);
+
+        let filter_lower = self.snippet_filter.trim().to_lowercase();
+        egui::ScrollArea::vertical()
+            .id_salt("snippets_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let mut any = false;
+                for (index, snippet) in self.snippets.iter().enumerate() {
+                    if !filter_lower.is_empty()
+                        && !snippet.name.to_lowercase().contains(&filter_lower)
+                        && !snippet.command.to_lowercase().contains(&filter_lower)
+                    {
+                        continue;
+                    }
+                    any = true;
+                    let row_id = ui.make_persistent_id(("snippet_row", index));
+                    let (row_rect, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+                    let hovered = ui.rect_contains_pointer(row_rect);
+                    if hovered {
+                        ui.painter()
+                            .rect_filled(row_rect, CornerRadius::same(6), palette.hover_bg);
+                    }
+                    let click_rect = if hovered {
+                        Rect::from_min_max(
+                            row_rect.min,
+                            Pos2::new((row_rect.max.x - 72.0).max(row_rect.min.x), row_rect.max.y),
+                        )
+                    } else {
+                        row_rect
+                    };
+                    let row_resp = ui.interact(click_rect, row_id, Sense::click());
+                    if row_resp.double_clicked() {
+                        action = Some(Action::Run(index));
+                    }
+
+                    let icon_rect = Rect::from_center_size(
+                        Pos2::new(row_rect.min.x + 16.0, row_rect.center().y),
+                        vec2(13.0, 13.0),
+                    );
+                    ui_style::paint_icon(
+                        ui.painter(),
+                        icon_rect,
+                        Icon::Bolt,
+                        if snippet.auto_enter {
+                            palette.success
+                        } else {
+                            palette.warning
+                        },
+                    );
+
+                    let text_right = if hovered {
+                        row_rect.max.x - 74.0
+                    } else {
+                        row_rect.max.x - 8.0
+                    };
+                    let text_rect = Rect::from_min_max(
+                        Pos2::new(row_rect.min.x + 30.0, row_rect.min.y + 4.0),
+                        Pos2::new(text_right.max(row_rect.min.x + 40.0), row_rect.max.y - 4.0),
+                    );
+                    let mut text_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(text_rect)
+                            .layout(Layout::top_down(Align::LEFT)),
+                    );
+                    text_ui.spacing_mut().item_spacing.y = 0.0;
+                    text_ui.add(
+                        egui::Label::new(
+                            RichText::new(&snippet.name)
+                                .size(12.5)
+                                .color(palette.text_primary),
+                        )
+                        .truncate(),
+                    );
+                    text_ui.add(
+                        egui::Label::new(
+                            RichText::new(&snippet.command)
+                                .monospace()
+                                .size(10.5)
+                                .color(palette.text_muted),
+                        )
+                        .truncate(),
+                    );
+
+                    if hovered {
+                        let act_rect = Rect::from_min_max(
+                            Pos2::new(row_rect.max.x - 72.0, row_rect.min.y),
+                            Pos2::new(row_rect.max.x - 4.0, row_rect.max.y),
+                        );
+                        let mut act_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(act_rect)
+                                .layout(Layout::right_to_left(Align::Center)),
+                        );
+                        act_ui.spacing_mut().item_spacing.x = 1.0;
+                        if ui_style::icon_button(
+                            &mut act_ui,
+                            palette,
+                            Icon::Trash,
+                            21.0,
+                            false,
+                            true,
+                            "删除",
+                        )
+                        .clicked()
+                        {
+                            action = Some(Action::Delete(index));
+                        }
+                        if ui_style::icon_button(
+                            &mut act_ui,
+                            palette,
+                            Icon::Edit,
+                            21.0,
+                            false,
+                            false,
+                            "编辑",
+                        )
+                        .clicked()
+                        {
+                            action = Some(Action::Edit(index));
+                        }
+                        if ui_style::icon_button(
+                            &mut act_ui,
+                            palette,
+                            Icon::Play,
+                            21.0,
+                            false,
+                            false,
+                            if snippet.auto_enter {
+                                "发送到当前窗格并回车执行"
+                            } else {
+                                "填入当前窗格命令行"
+                            },
+                        )
+                        .clicked()
+                        {
+                            action = Some(Action::Run(index));
+                        }
+                    }
+                }
+                if !any {
+                    ui.add_space(20.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("没有匹配的命令片段")
+                                .size(12.0)
+                                .color(palette.text_muted),
+                        );
+                    });
+                }
+            });
+
+        match action {
+            Some(Action::Run(index)) => {
+                if let Some(snippet) = self.snippets.get(index).cloned() {
+                    if let Some(view) = self
+                        .tabs
+                        .get_mut(self.active)
+                        .and_then(|tab| tab.active_terminal_mut())
+                    {
+                        view.session.write(snippet.command.as_bytes());
+                        if snippet.auto_enter {
+                            view.session.write(b"\r");
+                        }
+                        view.needs_focus = true;
+                        self.status = format!("已发送：{}", snippet.name);
+                    } else {
+                        self.status = "当前没有活动终端窗格".to_owned();
+                    }
+                }
+            }
+            Some(Action::Edit(index)) => {
+                if let Some(snippet) = self.snippets.get(index) {
+                    self.editing_snippet = Some(SnippetForm::from_snippet(index, snippet));
+                }
+            }
+            Some(Action::Delete(index)) => {
+                if index < self.snippets.len() {
+                    let name = self.snippets.remove(index).name;
+                    self.status = match snippets::save_snippets(&self.snippets) {
+                        Ok(()) => format!("已删除命令片段 {name}"),
+                        Err(err) => err,
+                    };
+                }
+            }
+            Some(Action::New) => {
+                self.editing_snippet = Some(SnippetForm::new());
+            }
+            None => {}
+        }
+    }
+
+    fn show_snippet_editor(&mut self, ctx: &egui::Context) {
+        let (save, cancel) = {
+            let Some(form) = self.editing_snippet.as_mut() else {
+                return;
+            };
+            let title = if form.editing_index.is_some() {
+                "编辑命令片段"
+            } else {
+                "新建命令片段"
+            };
+            let mut save = false;
+            let mut cancel = false;
+
+            egui::Window::new(title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    egui::Grid::new("snippet_form_grid")
+                        .num_columns(2)
+                        .spacing([8.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("名称");
+                            ui.add(TextEdit::singleline(&mut form.name).desired_width(260.0));
+                            ui.end_row();
+
+                            ui.label("命令");
+                            ui.add(
+                                TextEdit::multiline(&mut form.command)
+                                    .desired_width(260.0)
+                                    .desired_rows(3)
+                                    .code_editor(),
+                            );
+                            ui.end_row();
+
+                            ui.label("发送方式");
+                            ui.checkbox(&mut form.auto_enter, "发送后自动回车执行");
+                            ui.end_row();
+                        });
+
+                    if !form.error.is_empty() {
+                        ui.colored_label(Color32::LIGHT_RED, &form.error);
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("保存").clicked() {
+                            save = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+
+            (save, cancel)
+        };
+
+        if cancel {
+            self.editing_snippet = None;
+            return;
+        }
+        if !save {
+            return;
+        }
+
+        let Some(form) = self.editing_snippet.clone() else {
+            return;
+        };
+        let name = form.name.trim();
+        let command = form.command.trim_end_matches(['\r', '\n']);
+        if name.is_empty() {
+            if let Some(f) = self.editing_snippet.as_mut() {
+                f.error = "名称不能为空".to_owned();
+            }
+            return;
+        }
+        if command.is_empty() {
+            if let Some(f) = self.editing_snippet.as_mut() {
+                f.error = "命令不能为空".to_owned();
+            }
+            return;
+        }
+
+        let snippet = Snippet {
+            name: name.to_owned(),
+            command: command.to_owned(),
+            auto_enter: form.auto_enter,
+        };
+        if let Some(idx) = form.editing_index {
+            if idx < self.snippets.len() {
+                self.snippets[idx] = snippet;
+            }
+        } else {
+            self.snippets.push(snippet);
+        }
+        self.status = match snippets::save_snippets(&self.snippets) {
+            Ok(()) => "命令片段已保存".to_owned(),
+            Err(err) => err,
+        };
+        self.editing_snippet = None;
+    }
+
+    fn show_transcripts_sidebar(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &UiPalette,
+    ) {
+        enum Action {
+            ResumeAgent(usize),
+            CopyAll(usize),
+            Preview(usize),
+            Delete(usize),
+            ExportNow,
+            Refresh,
+        }
+        let mut action: Option<Action> = None;
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("历史沉淀")
+                    .size(12.5)
+                    .strong()
+                    .color(palette.text_primary),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if ui_style::icon_button(ui, palette, Icon::Refresh, 24.0, false, false, "刷新列表")
+                    .clicked()
+                {
+                    action = Some(Action::Refresh);
+                }
+                if ui_style::icon_button(
+                    ui,
+                    palette,
+                    Icon::Download,
+                    24.0,
+                    false,
+                    false,
+                    "导出当前窗格输出 (Ctrl+Shift+S)",
+                )
+                .clicked()
+                {
+                    action = Some(Action::ExportNow);
+                }
+            });
+        });
+        ui.add_space(4.0);
+
+        egui::Frame::NONE
+            .fill(palette.input_bg)
+            .stroke(Stroke::new(1.0, palette.border_subtle))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(7, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let (ic_r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                    ui_style::paint_icon(ui.painter(), ic_r, Icon::Search, palette.text_muted);
+                    let clear_w = if self.transcript_filter.is_empty() {
+                        0.0
+                    } else {
+                        18.0
+                    };
+                    ui.add(
+                        TextEdit::singleline(&mut self.transcript_filter)
+                            .frame(egui::Frame::NONE)
+                            .desired_width((ui.available_width() - clear_w).max(60.0))
+                            .hint_text(
+                                RichText::new("搜索历史记录…")
+                                    .size(12.0)
+                                    .color(palette.text_muted),
+                            ),
+                    );
+                    if !self.transcript_filter.is_empty()
+                        && ui_style::icon_button(ui, palette, Icon::Close, 16.0, false, false, "清除")
+                            .clicked()
+                    {
+                        self.transcript_filter.clear();
+                    }
+                });
+            });
+        ui.add_space(6.0);
+
+        let filter_lower = self.transcript_filter.trim().to_lowercase();
+        egui::ScrollArea::vertical()
+            .id_salt("transcripts_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let mut any = false;
+                for (index, entry) in self.transcripts.iter().enumerate() {
+                    if !filter_lower.is_empty()
+                        && !entry.name.to_lowercase().contains(&filter_lower)
+                    {
+                        continue;
+                    }
+                    any = true;
+                    let row_id = ui.make_persistent_id(("transcript_row", index));
+                    let (row_rect, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+                    let hovered = ui.rect_contains_pointer(row_rect);
+                    if hovered {
+                        ui.painter()
+                            .rect_filled(row_rect, CornerRadius::same(6), palette.hover_bg);
+                    }
+                    let click_rect = if hovered {
+                        Rect::from_min_max(
+                            row_rect.min,
+                            Pos2::new((row_rect.max.x - 92.0).max(row_rect.min.x), row_rect.max.y),
+                        )
+                    } else {
+                        row_rect
+                    };
+                    let row_resp = ui.interact(click_rect, row_id, Sense::click());
+                    if row_resp.double_clicked() {
+                        action = Some(Action::Preview(index));
+                    }
+
+                    let icon_rect = Rect::from_center_size(
+                        Pos2::new(row_rect.min.x + 16.0, row_rect.center().y),
+                        vec2(13.0, 13.0),
+                    );
+                    let icon_col = match entry.ext.as_str() {
+                        "md" => palette.accent,
+                        "json" => palette.warning,
+                        _ => palette.text_muted,
+                    };
+                    ui_style::paint_icon(ui.painter(), icon_rect, Icon::History, icon_col);
+
+                    let text_right = if hovered {
+                        row_rect.max.x - 94.0
+                    } else {
+                        row_rect.max.x - 8.0
+                    };
+                    let text_rect = Rect::from_min_max(
+                        Pos2::new(row_rect.min.x + 30.0, row_rect.min.y + 4.0),
+                        Pos2::new(text_right.max(row_rect.min.x + 40.0), row_rect.max.y - 4.0),
+                    );
+                    let mut text_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(text_rect)
+                            .layout(Layout::top_down(Align::LEFT)),
+                    );
+                    text_ui.spacing_mut().item_spacing.y = 0.0;
+                    text_ui.add(
+                        egui::Label::new(
+                            RichText::new(&entry.name)
+                                .size(12.0)
+                                .color(palette.text_primary),
+                        )
+                        .truncate(),
+                    );
+                    text_ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{} · {}",
+                                entry.ext.to_uppercase(),
+                                format_bytes(entry.size)
+                            ))
+                            .size(10.5)
+                            .color(palette.text_muted),
+                        )
+                        .truncate(),
+                    );
+
+                    if hovered {
+                        let act_rect = Rect::from_min_max(
+                            Pos2::new(row_rect.max.x - 92.0, row_rect.min.y),
+                            Pos2::new(row_rect.max.x - 4.0, row_rect.max.y),
+                        );
+                        let mut act_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(act_rect)
+                                .layout(Layout::right_to_left(Align::Center)),
+                        );
+                        act_ui.spacing_mut().item_spacing.x = 1.0;
+                        if ui_style::icon_button(
+                            &mut act_ui,
+                            palette,
+                            Icon::Trash,
+                            21.0,
+                            false,
+                            true,
+                            "删除",
+                        )
+                        .clicked()
+                        {
+                            action = Some(Action::Delete(index));
+                        }
+                        if ui_style::icon_button(
+                            &mut act_ui,
+                            palette,
+                            Icon::Eye,
+                            21.0,
+                            false,
+                            false,
+                            "预览",
+                        )
+                        .clicked()
+                        {
+                            action = Some(Action::Preview(index));
+                        }
+                        if ui_style::icon_button(
+                            &mut act_ui,
+                            palette,
+                            Icon::Copy,
+                            21.0,
+                            false,
+                            false,
+                            "复制全文",
+                        )
+                        .clicked()
+                        {
+                            action = Some(Action::CopyAll(index));
+                        }
+                        if ui_style::icon_button(
+                            &mut act_ui,
+                            palette,
+                            Icon::Play,
+                            21.0,
+                            false,
+                            false,
+                            "续接给当前终端 Agent（不自动回车）",
+                        )
+                        .clicked()
+                        {
+                            action = Some(Action::ResumeAgent(index));
+                        }
+                    }
+                }
+                if !any {
+                    ui.add_space(20.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("暂无沉淀记录\n按 Ctrl+Shift+S 导出当前窗格")
+                                .size(11.5)
+                                .color(palette.text_muted),
+                        );
+                    });
+                }
+            });
+
+        match action {
+            Some(Action::ResumeAgent(index)) => {
+                if let Some(entry) = self.transcripts.get(index) {
+                    let prompt = transcript::build_agent_resume_prompt(&entry.path);
+                    if let Some(view) = self
+                        .tabs
+                        .get_mut(self.active)
+                        .and_then(|tab| tab.active_terminal_mut())
+                    {
+                        view.paste_text(&prompt);
+                        view.needs_focus = true;
+                        self.status = format!("已填入 Agent 续接指令：{}", entry.name);
+                    } else {
+                        self.status = "当前没有活动终端窗格".to_owned();
+                    }
+                }
+            }
+            Some(Action::CopyAll(index)) => {
+                if let Some(entry) = self.transcripts.get(index) {
+                    match std::fs::read_to_string(&entry.path) {
+                        Ok(text) => {
+                            ctx.output_mut(|o| {
+                                o.commands.push(egui::OutputCommand::CopyText(text));
+                            });
+                            self.status = format!("已复制全文：{}", entry.name);
+                        }
+                        Err(err) => {
+                            self.status = format!("读取失败: {err}");
+                        }
+                    }
+                }
+            }
+            Some(Action::Preview(index)) => {
+                if let Some(entry) = self.transcripts.get(index) {
+                    match transcript::read_preview(&entry.path, 24_000) {
+                        Ok(content) => {
+                            self.preview_transcript = Some(TranscriptPreview {
+                                title: entry.name.clone(),
+                                path: entry.path.clone(),
+                                content,
+                            });
+                        }
+                        Err(err) => {
+                            self.status = err;
+                        }
+                    }
+                }
+            }
+            Some(Action::Delete(index)) => {
+                if let Some(entry) = self.transcripts.get(index).cloned() {
+                    match std::fs::remove_file(&entry.path) {
+                        Ok(()) => {
+                            self.refresh_transcripts();
+                            self.status = format!("已删除记录 {}", entry.name);
+                        }
+                        Err(err) => {
+                            self.status = format!("删除失败: {err}");
+                        }
+                    }
+                }
+            }
+            Some(Action::ExportNow) => {
+                self.open_export_transcript();
+            }
+            Some(Action::Refresh) => {
+                self.refresh_transcripts();
+            }
+            None => {}
+        }
+    }
+
+    fn show_export_transcript_window(&mut self, ctx: &egui::Context) {
+        let (save, save_and_copy, cancel) = {
+            let Some(form) = self.export_form.as_mut() else {
+                return;
+            };
+            let mut save = false;
+            let mut save_and_copy = false;
+            let mut cancel = false;
+
+            egui::Window::new("导出会话记录（Agent 上下文沉淀）")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "已捕获当前窗格 {} 行干净输出（来源：{}）",
+                            form.lines.len(),
+                            form.source
+                        ))
+                        .small(),
+                    );
+                    ui.add_space(4.0);
+                    egui::Grid::new("export_transcript_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("记录标题");
+                            ui.add(TextEdit::singleline(&mut form.title).desired_width(280.0));
+                            ui.end_row();
+
+                            ui.label("导出格式");
+                            egui::ComboBox::from_id_salt("export_format_combo")
+                                .selected_text(form.format.label())
+                                .width(280.0)
+                                .show_ui(ui, |ui| {
+                                    for fmt in [
+                                        TranscriptFormat::Markdown,
+                                        TranscriptFormat::Text,
+                                        TranscriptFormat::Json,
+                                    ] {
+                                        ui.selectable_value(&mut form.format, fmt, fmt.label());
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("沉淀目录");
+                            ui.add(TextEdit::singleline(&mut form.dir).desired_width(280.0));
+                            ui.end_row();
+                        });
+
+                    if !form.error.is_empty() {
+                        ui.colored_label(Color32::LIGHT_RED, &form.error);
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("保存记录").clicked() {
+                            save = true;
+                        }
+                        if ui
+                            .button("保存并复制 Agent 续接指令")
+                            .on_hover_text("保存后自动复制提示词，可直接粘贴给下一次 AI Agent 会话")
+                            .clicked()
+                        {
+                            save_and_copy = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            (save, save_and_copy, cancel)
+        };
+
+        if cancel {
+            self.export_form = None;
+            return;
+        }
+        if !save && !save_and_copy {
+            return;
+        }
+
+        let Some(form) = self.export_form.take() else {
+            return;
+        };
+        let title = if form.title.trim().is_empty() {
+            "session"
+        } else {
+            form.title.trim()
+        };
+        let dir = std::path::PathBuf::from(form.dir.trim());
+        match transcript::save_transcript(&dir, title, &form.source, form.lines, form.format) {
+            Ok(saved_path) => {
+                if save_and_copy {
+                    let prompt = transcript::build_agent_resume_prompt(&saved_path);
+                    ctx.output_mut(|o| o.commands.push(egui::OutputCommand::CopyText(prompt)));
+                    self.status = format!("已沉淀并复制续接指令：{}", saved_path.display());
+                } else {
+                    self.status = format!("已沉淀记录：{}", saved_path.display());
+                }
+                self.refresh_transcripts();
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.focus_active();
+                }
+            }
+            Err(err) => {
+                self.status = err;
+            }
+        }
+    }
+
+    fn show_transcript_preview_window(&mut self, ctx: &egui::Context) {
+        let Some(preview) = self.preview_transcript.as_ref() else {
+            return;
+        };
+        let mut open = true;
+        let mut send_to_agent = false;
+        let mut copy_all = false;
+        let title = preview.title.clone();
+        let path = preview.path.clone();
+        let content = preview.content.clone();
+
+        egui::Window::new(format!("记录预览：{title}"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_size([640.0, 440.0])
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(RichText::new(path.display().to_string()).small().weak());
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(340.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(&content).monospace().small())
+                                .selectable(true),
+                        );
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("续接给当前终端 Agent").clicked() {
+                        send_to_agent = true;
+                    }
+                    if ui.button("复制全文").clicked() {
+                        copy_all = true;
+                    }
+                });
+            });
+
+        if send_to_agent {
+            let prompt = transcript::build_agent_resume_prompt(&path);
+            if let Some(view) = self
+                .tabs
+                .get_mut(self.active)
+                .and_then(|tab| tab.active_terminal_mut())
+            {
+                view.paste_text(&prompt);
+                view.needs_focus = true;
+                self.status = format!("已填入 Agent 续接指令：{title}");
+            }
+            open = false;
+        }
+        if copy_all
+            && let Ok(full) = std::fs::read_to_string(&path) {
+                ctx.output_mut(|o| o.commands.push(egui::OutputCommand::CopyText(full)));
+                self.status = format!("已复制全文：{title}");
+            }
+        if !open {
+            self.preview_transcript = None;
+        }
+    }
+
+    fn show_host_key_prompt(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.pending_host_key.as_ref() else {
+            return;
+        };
+        let mut decision: Option<HostKeyDecision> = None;
+
+        egui::Window::new("信任未知 SSH 主机？")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "首次连接到主机 {}:{}，该主机的公钥尚未记录在 known_hosts 中。",
+                    prompt.host, prompt.port
+                ));
+                ui.add_space(6.0);
+                ui.group(|ui| {
+                    ui.label(format!("密钥算法：{}", prompt.algorithm));
+                    ui.label(
+                        RichText::new(format!("SHA-256 指纹：{}", prompt.fingerprint))
+                            .monospace()
+                            .small(),
+                    );
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("信任并写入 known_hosts").clicked() {
+                        decision = Some(HostKeyDecision::TrustAndSave);
+                    }
+                    if ui.button("仅本次信任").clicked() {
+                        decision = Some(HostKeyDecision::TrustOnce);
+                    }
+                    if ui.button("拒绝连接").clicked() {
+                        decision = Some(HostKeyDecision::Reject);
+                    }
+                });
+            });
+
+        if let Some(choice) = decision
+            && let Some(prompt) = self.pending_host_key.take() {
+                let _ = prompt.responder.send(choice);
+            }
+    }
+
+    fn show_import_export_window(&mut self, ctx: &egui::Context) {
+        if !self.io_dialog_open {
+            return;
+        }
+        let mut open = self.io_dialog_open;
+        let mut do_export = false;
+        let mut do_import = false;
+        let mut do_import_ssh_config = false;
+        let mut close_clicked = false;
+
+        egui::Window::new("导入 / 导出连接配置")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("JSON 连接配置文件路径（不包含明文密码）：");
+                ui.add(TextEdit::singleline(&mut self.io_path).desired_width(360.0));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("导出全部配置").clicked() {
+                        do_export = true;
+                    }
+                    if ui.button("从 JSON 导入").clicked() {
+                        do_import = true;
+                    }
+                    if ui
+                        .button("从 ~/.ssh/config 导入")
+                        .on_hover_text(format!(
+                            "解析 {} 中的 SSH 主机配置并导入到 ssh_config 分组",
+                            profiles::ssh_config_path().display()
+                        ))
+                        .clicked()
+                    {
+                        do_import_ssh_config = true;
+                    }
+                });
+                ui.separator();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("关闭").clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+
+        if close_clicked {
+            open = false;
+        }
+        if do_export {
+            let path = std::path::PathBuf::from(self.io_path.trim());
+            self.status = match profiles::export_profiles_to(&path, &self.profiles) {
+                Ok(()) => format!("已导出 {} 个连接配置到 {}", self.profiles.len(), path.display()),
+                Err(err) => err,
+            };
+        }
+        if do_import {
+            let path = std::path::PathBuf::from(self.io_path.trim());
+            match profiles::import_profiles_from(&path, &mut self.profiles) {
+                Ok((added, skipped)) => {
+                    let save_res = profiles::save_profiles(&self.profiles);
+                    self.status = match save_res {
+                        Ok(()) => format!("导入完成：新增 {added} 个，跳过重名 {skipped} 个"),
+                        Err(err) => err,
+                    };
+                }
+                Err(err) => {
+                    self.status = err;
+                }
+            }
+        }
+        if do_import_ssh_config {
+            match profiles::import_from_ssh_config(&mut self.profiles) {
+                Ok((added, skipped)) => {
+                    let save_res = profiles::save_profiles(&self.profiles);
+                    self.status = match save_res {
+                        Ok(()) => format!(
+                            "已从 ~/.ssh/config 导入：新增 {added} 个，跳过重名 {skipped} 个"
+                        ),
+                        Err(err) => err,
+                    };
+                }
+                Err(err) => {
+                    self.status = err;
+                }
+            }
+        }
+        self.io_dialog_open = open;
+    }
+
+    fn show_profile_editor(&mut self, ctx: &egui::Context) {
+        let (save, cancel) = {
+            let Some(form) = self.editing.as_mut() else {
+                return;
+            };
+            let title = if form.original_name.is_some() {
+                "编辑会话"
+            } else {
+                "新建会话"
+            };
+            let mut save = false;
+            let mut cancel = false;
+
+            egui::Window::new(title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    egui::Grid::new("profile_form_grid")
+                        .num_columns(2)
+                        .spacing([8.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("名称");
+                            ui.add(TextEdit::singleline(&mut form.name).desired_width(240.0));
+                            ui.end_row();
+
+                            ui.label("分组");
+                            ui.add(
+                                TextEdit::singleline(&mut form.group)
+                                    .desired_width(240.0)
+                                    .hint_text("可选，如：生产环境 / 测试机"),
+                            );
+                            ui.end_row();
+
+                            ui.label("类型");
+                            ui.horizontal(|ui| {
+                                if ui.selectable_label(!form.is_ssh, "本地").clicked() {
+                                    form.is_ssh = false;
+                                }
+                                if ui.selectable_label(form.is_ssh, "SSH").clicked() {
+                                    form.is_ssh = true;
+                                }
+                            });
+                            ui.end_row();
+
+                            if form.is_ssh {
+                                ui.label("主机");
+                                ui.add(TextEdit::singleline(&mut form.host).desired_width(240.0));
+                                ui.end_row();
+
+                                ui.label("端口");
+                                ui.add(TextEdit::singleline(&mut form.port).desired_width(80.0));
+                                ui.end_row();
+
+                                ui.label("用户名");
+                                ui.add(
+                                    TextEdit::singleline(&mut form.username).desired_width(240.0),
+                                );
+                                ui.end_row();
+
+                                ui.label("认证方式");
+                                ui.horizontal(|ui| {
+                                    if ui.selectable_label(!form.use_key, "密码").clicked() {
+                                        form.use_key = false;
+                                    }
+                                    if ui.selectable_label(form.use_key, "私钥").clicked() {
+                                        form.use_key = true;
+                                    }
+                                });
+                                ui.end_row();
+
+                                if form.use_key {
+                                    ui.label("私钥路径");
+                                    ui.add(
+                                        TextEdit::singleline(&mut form.key_path)
+                                            .desired_width(240.0),
+                                    );
+                                    ui.end_row();
+                                }
+
+                                ui.label(if form.use_key { "私钥口令" } else { "密码" });
+                                ui.add(
+                                    TextEdit::singleline(&mut form.secret)
+                                        .password(true)
+                                        .desired_width(240.0)
+                                        .hint_text("留空则使用系统凭据管理中已保存的内容"),
+                                );
+                                ui.end_row();
+
+                                ui.label("心跳保活 (秒)");
+                                ui.add(
+                                    TextEdit::singleline(&mut form.keepalive_secs)
+                                        .desired_width(80.0)
+                                        .hint_text("30（0 关闭）"),
+                                );
+                                ui.end_row();
+
+                                ui.label("本地端口转发 (-L)");
+                                ui.add(
+                                    TextEdit::multiline(&mut form.local_forwards)
+                                        .desired_width(240.0)
+                                        .desired_rows(2)
+                                        .code_editor()
+                                        .hint_text("每行一条：3307:127.0.0.1:3306"),
+                                );
+                                ui.end_row();
+                            } else {
+                                ui.label("Shell 路径");
+                                ui.add(
+                                    TextEdit::singleline(&mut form.shell)
+                                        .desired_width(240.0)
+                                        .hint_text("留空使用系统默认 Shell"),
+                                );
+                                ui.end_row();
+                            }
+                        });
+
+                    if !form.error.is_empty() {
+                        ui.colored_label(Color32::LIGHT_RED, &form.error);
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("保存").clicked() {
+                            save = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+
+            (save, cancel)
+        };
+
+        if cancel {
+            self.editing = None;
+            return;
+        }
+        if !save {
+            return;
+        }
+
+        let Some(form) = self.editing.clone() else {
+            return;
+        };
+        match form.build_profile() {
+            Ok((profile, secret)) => {
+                let old_name = form.original_name.clone();
+                if let Some(old) = &old_name {
+                    if let Some(position) = self.profiles.iter().position(|p| &p.name == old) {
+                        self.profiles[position] = profile.clone();
+                    } else {
+                        self.profiles.push(profile.clone());
+                    }
+                } else {
+                    if self.profiles.iter().any(|p| p.name == profile.name) {
+                        if let Some(form) = self.editing.as_mut() {
+                            form.error = "会话名称已存在".to_owned();
+                        }
+                        return;
+                    }
+                    self.profiles.push(profile.clone());
+                }
+
+                if let Some(secret) = &secret {
+                    match profiles::save_secret(&profile.name, secret) {
+                        Ok(()) => self.status = "会话已保存".to_owned(),
+                        Err(error) => {
+                            self.status = format!("会话已保存，但凭据保存失败: {error}");
+                        }
+                    }
+                    if let Some(old) = &old_name
+                        && old != &profile.name {
+                            profiles::delete_secret(old);
+                        }
+                } else {
+                    self.status = "会话已保存".to_owned();
+                    if let Some(old) = &old_name
+                        && old != &profile.name {
+                            if let Some(secret) = profiles::load_secret(old) {
+                                let _ = profiles::save_secret(&profile.name, &secret);
+                            }
+                            profiles::delete_secret(old);
+                        }
+                }
+                if let Err(error) = profiles::save_profiles(&self.profiles) {
+                    self.status = error;
+                }
+                self.editing = None;
+            }
+            Err(error) => {
+                if let Some(form) = self.editing.as_mut() {
+                    form.error = error;
+                }
+            }
+        }
+    }
+
+    fn show_sftp_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, palette: &UiPalette) {
+        let active = self.active;
+        let visible = self
+            .tabs
+            .get(active)
+            .and_then(|tab| tab.sftp.as_ref())
+            .is_some_and(|panel| panel.open);
+        if !visible {
+            return;
+        }
+        let tx = self.sftp_tx.clone();
+        let ctx2 = ctx.clone();
+        let max_w = (ctx.content_rect().width() * 0.45).clamp(280.0, 520.0);
+        egui::Panel::right("sftp_panel")
+            .resizable(true)
+            .default_size(340.0)
+            .min_size(240.0)
+            .max_size(max_w)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.sidebar_bg)
+                    .stroke(Stroke::new(1.0, palette.border_subtle))
+                    .inner_margin(egui::Margin::symmetric(10, 10)),
+            )
+            .show(ui, |ui| {
+                ui.set_max_width(ui.available_width());
+                if let Some(tab) = self.tabs.get_mut(active) {
+                    let tab_id = tab.id;
+                    let handle = tab.ssh_handle();
+                    if let Some(panel) = tab.sftp.as_mut() {
+                        panel.ui(ui, &ctx2, tab_id, &tx, handle, palette);
+                    }
+                }
+            });
+    }
+
+    fn show_active_terminal(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.tabs.is_empty() {
+            ui.centered_and_justified(|ui| {
+                ui.label("没有打开的终端，点击左上角 + 新建");
+            });
+            return;
+        }
+        let active = self.active.min(self.tabs.len() - 1);
+        let full_rect = ui.max_rect();
+        let allow_input = self.editing.is_none()
+            && self.editing_snippet.is_none()
+            && self.export_form.is_none()
+            && self.preview_transcript.is_none()
+            && self.pending_host_key.is_none()
+            && !self.settings_open
+            && !self.io_dialog_open
+            && self.renaming_tab.is_none();
+        let active_theme = theme::by_id(&self.settings.theme_id);
+        let default_font_size = self.settings.font_size;
+        let line_height = self.settings.line_height;
+
+        let mut leaves = Vec::new();
+        let mut dividers = Vec::new();
+        let active_pane_id;
+        {
+            let Some(tab) = self.tabs.get(active) else {
+                return;
+            };
+            tab.layout
+                .compute_rects(full_rect, 4.0, &mut leaves, &mut dividers);
+            active_pane_id = tab.active_pane;
+        }
+
+        // Alt+Arrow pane navigation when multiple panes exist.
+        if allow_input && leaves.len() > 1 {
+            let nav = ui.input(|input| {
+                if !input.modifiers.alt || input.modifiers.ctrl {
+                    return None;
+                }
+                if input.key_pressed(Key::ArrowLeft) {
+                    Some((-1i8, 0i8))
+                } else if input.key_pressed(Key::ArrowRight) {
+                    Some((1, 0))
+                } else if input.key_pressed(Key::ArrowUp) {
+                    Some((0, -1))
+                } else if input.key_pressed(Key::ArrowDown) {
+                    Some((0, 1))
+                } else {
+                    None
+                }
+            });
+            if let Some((dx, dy)) = nav
+                && let Some(neighbor) = layout::find_neighbor(&leaves, active_pane_id, dx, dy)
+                    && let Some(tab) = self.tabs.get_mut(active) {
+                        tab.active_pane = neighbor;
+                        tab.focus_active();
+                    }
+        }
+
+        let multi_pane = leaves.len() > 1;
+        let mut newly_focused_pane: Option<u64> = None;
+        let mut pending_action: Option<(u64, PaneAction)> = None;
+
+        if let Some(tab) = self.tabs.get_mut(active) {
+            for &(pane_id, pane_rect) in &leaves {
+                let is_active = pane_id == tab.active_pane;
+                let inner_rect = if multi_pane {
+                    pane_rect.shrink(1.5)
+                } else {
+                    pane_rect
+                };
+                if let Some(pane) = tab.panes.iter_mut().find(|p| p.id == pane_id) {
+                    match &mut pane.state {
+                        PaneState::Connecting { detail } => {
+                            let detail = detail.clone();
+                            let resp = ui.interact(
+                                inner_rect,
+                                egui::Id::unique(("pane_connecting", pane_id)),
+                                Sense::click(),
+                            );
+                            if resp.clicked() {
+                                newly_focused_pane = Some(pane_id);
+                            }
+                            ui.painter().rect_filled(inner_rect, CornerRadius::ZERO, active_theme.bg);
+                            ui.painter().text(
+                                inner_rect.center(),
+                                Align2::CENTER_CENTER,
+                                format!("正在连接 {detail}…"),
+                                FontId::proportional(14.0),
+                                active_theme.fg,
+                            );
+                        }
+                        PaneState::Failed { error } => {
+                            let error = error.clone();
+                            let resp = ui.interact(
+                                inner_rect,
+                                egui::Id::unique(("pane_failed", pane_id)),
+                                Sense::click(),
+                            );
+                            if resp.clicked() {
+                                newly_focused_pane = Some(pane_id);
+                            }
+                            ui.painter().rect_filled(inner_rect, CornerRadius::ZERO, active_theme.bg);
+                            ui.painter().text(
+                                inner_rect.center(),
+                                Align2::CENTER_CENTER,
+                                format!("连接失败\n{error}"),
+                                FontId::proportional(14.0),
+                                Color32::LIGHT_RED,
+                            );
+                        }
+                        PaneState::Terminal(view) => {
+                            let (clicked, action) = view.show(
+                                ui,
+                                ctx,
+                                inner_rect,
+                                active_theme,
+                                default_font_size,
+                                line_height,
+                                &mut self.clipboard,
+                                allow_input,
+                                is_active,
+                            );
+                            if clicked && !is_active {
+                                newly_focused_pane = Some(pane_id);
+                            }
+                            if action != PaneAction::None {
+                                pending_action = Some((pane_id, action));
+                            }
+                        }
+                    }
+                }
+
+                if multi_pane {
+                    let palette = UiPalette::from_theme(active_theme);
+                    let border_color = if is_active {
+                        palette.accent
+                    } else {
+                        palette.border_subtle
+                    };
+                    let width = if is_active { 1.5 } else { 1.0 };
+                    ui.painter().rect_stroke(
+                        pane_rect,
+                        CornerRadius::ZERO,
+                        Stroke::new(width, border_color),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+
+            // Interactive draggable split dividers
+            let div_palette = UiPalette::from_theme(active_theme);
+            for div in &dividers {
+                let div_id = egui::Id::unique(("split_divider", tab.id, div.split_id));
+                let resp = ui.interact(div.rect.expand(2.0), div_id, Sense::drag());
+                let hovered_or_dragged = resp.hovered() || resp.dragged();
+                if hovered_or_dragged {
+                    ctx.set_cursor_icon(match div.dir {
+                        SplitDir::Horizontal => egui::CursorIcon::ResizeHorizontal,
+                        SplitDir::Vertical => egui::CursorIcon::ResizeVertical,
+                    });
+                }
+                let fill = if hovered_or_dragged {
+                    div_palette.accent
+                } else {
+                    div_palette.border
+                };
+                ui.painter().rect_filled(div.rect, CornerRadius::ZERO, fill);
+
+                if resp.dragged()
+                    && let Some(pointer) = resp.interact_pointer_pos() {
+                        let new_ratio = match div.dir {
+                            SplitDir::Horizontal => {
+                                (pointer.x - div.container.min.x) / div.container.width().max(1.0)
+                            }
+                            SplitDir::Vertical => {
+                                (pointer.y - div.container.min.y) / div.container.height().max(1.0)
+                            }
+                        };
+                        tab.layout.set_ratio(div.split_id, new_ratio);
+                        ctx.request_repaint();
+                    }
+            }
+
+            if let Some(pane_id) = newly_focused_pane {
+                tab.active_pane = pane_id;
+                tab.focus_active();
+            }
+        }
+
+        if let Some((pane_id, action)) = pending_action {
+            match action {
+                PaneAction::Split(dir) => self.split_pane(ctx, active, pane_id, dir),
+                PaneAction::ClosePane => self.close_pane(active, pane_id),
+                PaneAction::ExportTranscript => self.open_export_transcript(),
+                PaneAction::None => {}
+            }
+        }
+    }
+
+    fn show_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+
+        let mut open = self.settings_open;
+        let mut close_clicked = false;
+        let mut theme_changed = false;
+        let mut fonts_changed = false;
+        let mut font_size_changed = false;
+        let mut settings_changed = false;
+        let mut reset_defaults = false;
+
+        egui::Window::new("设置")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                egui::Grid::new("settings_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        // Theme picker
+                        ui.label("配色主题");
+                        ui.vertical(|ui| {
+                            let current = theme::by_id(&self.settings.theme_id);
+                            egui::ComboBox::from_id_salt("settings_theme_combo")
+                                .selected_text(current.name)
+                                .width(220.0)
+                                .show_ui(ui, |ui| {
+                                    for t in theme::all() {
+                                        if ui
+                                            .selectable_label(
+                                                self.settings.theme_id == t.id,
+                                                t.name,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.settings.theme_id = t.id.to_owned();
+                                            theme_changed = true;
+                                            settings_changed = true;
+                                        }
+                                    }
+                                });
+
+                            // Color swatch preview
+                            let preview = theme::by_id(&self.settings.theme_id);
+                            ui.horizontal(|ui| {
+                                let swatches = [
+                                    preview.bg,
+                                    preview.fg,
+                                    preview.ansi[1],
+                                    preview.ansi[2],
+                                    preview.ansi[3],
+                                    preview.ansi[4],
+                                    preview.ansi[5],
+                                    preview.ansi[6],
+                                ];
+                                for color in swatches {
+                                    let (swatch_rect, _) = ui.allocate_exact_size(
+                                        vec2(18.0, 12.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        swatch_rect,
+                                        CornerRadius::same(2),
+                                        color,
+                                    );
+                                    ui.painter().rect_stroke(
+                                        swatch_rect,
+                                        CornerRadius::same(2),
+                                        Stroke::new(0.5, Color32::from_gray(110)),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                            });
+                        });
+                        ui.end_row();
+
+                        // Font size
+                        ui.label("默认字号");
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.settings.font_size,
+                                        MIN_FONT_SIZE..=MAX_FONT_SIZE,
+                                    )
+                                    .step_by(1.0)
+                                    .suffix(" px"),
+                                )
+                                .changed()
+                            {
+                                font_size_changed = true;
+                                settings_changed = true;
+                            }
+                            if ui.small_button("默认").clicked() {
+                                self.settings.font_size = DEFAULT_FONT_SIZE;
+                                font_size_changed = true;
+                                settings_changed = true;
+                            }
+                        });
+                        ui.end_row();
+
+                        // Line height
+                        ui.label("行高倍率");
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.settings.line_height,
+                                        MIN_LINE_HEIGHT..=MAX_LINE_HEIGHT,
+                                    )
+                                    .step_by(0.05)
+                                    .fixed_decimals(2),
+                                )
+                                .changed()
+                            {
+                                settings_changed = true;
+                            }
+                            if ui.small_button("默认").clicked() {
+                                self.settings.line_height = DEFAULT_LINE_HEIGHT;
+                                settings_changed = true;
+                            }
+                        });
+                        ui.end_row();
+
+                        // Font filter
+                        ui.label("筛选字体");
+                        ui.add(
+                            TextEdit::singleline(&mut self.font_filter)
+                                .desired_width(220.0)
+                                .hint_text("输入关键字筛选下方系统字体…"),
+                        );
+                        ui.end_row();
+
+                        let filter_lower = self.font_filter.trim().to_lowercase();
+
+                        // Monospace font
+                        ui.label("等宽字体");
+                        let mono_label = self
+                            .settings
+                            .mono_font
+                            .as_deref()
+                            .unwrap_or("自动（推荐）");
+                        egui::ComboBox::from_id_salt("settings_mono_font_combo")
+                            .selected_text(mono_label)
+                            .width(220.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        self.settings.mono_font.is_none(),
+                                        "自动（推荐）",
+                                    )
+                                    .clicked()
+                                {
+                                    self.settings.mono_font = None;
+                                    fonts_changed = true;
+                                    settings_changed = true;
+                                }
+                                for name in &self.available_fonts {
+                                    if !filter_lower.is_empty()
+                                        && !name.to_lowercase().contains(&filter_lower)
+                                    {
+                                        continue;
+                                    }
+                                    let selected =
+                                        self.settings.mono_font.as_deref() == Some(name.as_str());
+                                    if ui.selectable_label(selected, name).clicked() {
+                                        self.settings.mono_font = Some(name.clone());
+                                        fonts_changed = true;
+                                        settings_changed = true;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        // CJK fallback font
+                        ui.label("中文回退字体");
+                        let cjk_label = self
+                            .settings
+                            .cjk_font
+                            .as_deref()
+                            .unwrap_or("自动（推荐）");
+                        egui::ComboBox::from_id_salt("settings_cjk_font_combo")
+                            .selected_text(cjk_label)
+                            .width(220.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        self.settings.cjk_font.is_none(),
+                                        "自动（推荐）",
+                                    )
+                                    .clicked()
+                                {
+                                    self.settings.cjk_font = None;
+                                    fonts_changed = true;
+                                    settings_changed = true;
+                                }
+                                for name in &self.available_fonts {
+                                    if !filter_lower.is_empty()
+                                        && !name.to_lowercase().contains(&filter_lower)
+                                    {
+                                        continue;
+                                    }
+                                    let selected =
+                                        self.settings.cjk_font.as_deref() == Some(name.as_str());
+                                    if ui.selectable_label(selected, name).clicked() {
+                                        self.settings.cjk_font = Some(name.clone());
+                                        fonts_changed = true;
+                                        settings_changed = true;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        // Default shell
+                        ui.label("默认本地 Shell");
+                        let shell_edit = ui.add(
+                            TextEdit::singleline(&mut self.shell_draft)
+                                .desired_width(220.0)
+                                .hint_text("留空使用系统默认 PowerShell"),
+                        );
+                        if shell_edit.changed() {
+                            let trimmed = self.shell_draft.trim();
+                            self.settings.default_shell = if trimmed.is_empty() {
+                                None
+                            } else {
+                                Some(trimmed.to_owned())
+                            };
+                            settings_changed = true;
+                        }
+                        ui.end_row();
+
+                        // Transcript directory
+                        ui.label("记录沉淀目录");
+                        let tdir_edit = ui.add(
+                            TextEdit::singleline(&mut self.transcript_dir_draft)
+                                .desired_width(220.0)
+                                .hint_text("留空默认 Documents\\rust-term-sessions"),
+                        );
+                        if tdir_edit.changed() {
+                            let trimmed = self.transcript_dir_draft.trim();
+                            self.settings.transcript_dir = if trimmed.is_empty() {
+                                None
+                            } else {
+                                Some(trimmed.to_owned())
+                            };
+                            self.transcripts_loaded = false;
+                            settings_changed = true;
+                        }
+                        ui.end_row();
+                    });
+
+                ui.separator();
+                ui.label(
+                    RichText::new(format!("配置文件：{}", settings::settings_path().display()))
+                        .small()
+                        .weak(),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button("恢复默认设置").clicked() {
+                        reset_defaults = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("关闭").clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        if close_clicked {
+            open = false;
+        }
+        if reset_defaults {
+            self.settings = Settings::default();
+            self.shell_draft.clear();
+            self.transcript_dir_draft.clear();
+            self.transcripts_loaded = false;
+            self.font_filter.clear();
+            theme_changed = true;
+            fonts_changed = true;
+            font_size_changed = true;
+            settings_changed = true;
+        }
+        if theme_changed {
+            self.apply_visuals(ctx);
+        }
+        if fonts_changed {
+            fonts::install(
+                ctx,
+                self.settings.mono_font.as_deref(),
+                self.settings.cjk_font.as_deref(),
+            );
+        }
+        if font_size_changed {
+            self.apply_default_font_size_to_all_panes();
+        }
+        if settings_changed {
+            self.persist_settings();
+            ctx.request_repaint();
+        }
+        if self.settings_open && !open
+            && let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.focus_active();
+            }
+        self.settings_open = open;
+    }
+    fn show_status_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, palette: &UiPalette) {
+        let active_tab = self.tabs.get(self.active);
+        let is_ssh_tab = active_tab.is_some_and(|t| t.ssh_handle().is_some());
+        let server_stats = active_tab
+            .and_then(|t| t.monitor.as_ref())
+            .and_then(|m| m.stats.clone());
+        let (dot_color, session_info, dims_info) = match active_tab {
+            Some(tab) => match tab.active_pane_ref().map(|p| &p.state) {
+                Some(PaneState::Terminal(view)) => {
+                    let exited = view.session.exited.load(Ordering::SeqCst);
+                    let kind = if view.session.ssh_handle().is_some() {
+                        "SSH"
+                    } else {
+                        "本地"
+                    };
+                    let dot = if exited {
+                        palette.text_muted
+                    } else {
+                        palette.success
+                    };
+                    let status_suffix = if exited { " · 已退出" } else { "" };
+                    (
+                        dot,
+                        format!("{} ({kind}{status_suffix})", tab.title),
+                        format!("{}×{}  ·  {:.0}px", view.cols, view.rows, view.font_size),
+                    )
+                }
+                Some(PaneState::Connecting { detail }) => {
+                    (palette.warning, format!("连接中: {detail}"), String::new())
+                }
+                Some(PaneState::Failed { .. }) => {
+                    (palette.danger, format!("{} · 连接失败", tab.title), String::new())
+                }
+                None => (palette.text_muted, "空闲".to_owned(), String::new()),
+            },
+            None => (palette.text_muted, "无活动终端".to_owned(), String::new()),
+        };
+
+        let mut toggle_monitor = false;
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (dot_rect, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
+            ui.painter()
+                .circle_filled(dot_rect.center(), 3.0, dot_color);
+            ui.label(
+                RichText::new(session_info)
+                    .size(11.5)
+                    .color(palette.text_secondary),
+            );
+            if !dims_info.is_empty() {
+                ui.label(
+                    RichText::new(dims_info)
+                        .size(11.0)
+                        .color(palette.text_muted),
+                );
+            }
+            if !self.status.is_empty() {
+                ui_style::toolbar_divider(ui, palette);
+                ui.label(
+                    RichText::new(&self.status)
+                        .size(11.5)
+                        .color(palette.accent),
+                );
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if is_ssh_tab {
+                    let mon_label = if self.monitor_enabled {
+                        "监控 开"
+                    } else {
+                        "监控 关"
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(mon_label)
+                                    .size(10.5)
+                                    .color(if self.monitor_enabled {
+                                        palette.accent
+                                    } else {
+                                        palette.text_muted
+                                    }),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .min_size(vec2(0.0, 18.0)),
+                        )
+                        .on_hover_text("开关远程 Linux 服务器实时状态监控")
+                        .clicked()
+                    {
+                        toggle_monitor = true;
+                    }
+
+                    if self.monitor_enabled
+                        && let Some(stats) = &server_stats {
+                            let level_color = |pct: f32| {
+                                if pct >= 85.0 {
+                                    palette.danger
+                                } else if pct >= 60.0 {
+                                    palette.warning
+                                } else {
+                                    palette.success
+                                }
+                            };
+                            if let Some(load) = stats.load_1m {
+                                ui.label(
+                                    RichText::new(format!("LOAD {load:.2}"))
+                                        .size(10.5)
+                                        .color(palette.text_muted),
+                                );
+                            }
+                            if let (Some(rx), Some(tx)) = (stats.net_rx_bps, stats.net_tx_bps) {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "↓{} ↑{}",
+                                        monitor::format_rate(rx),
+                                        monitor::format_rate(tx)
+                                    ))
+                                    .size(10.5)
+                                    .color(palette.text_secondary),
+                                );
+                            }
+                            if let Some(disk) = stats.disk_pct {
+                                ui.label(
+                                    RichText::new(format!("DISK {disk}%"))
+                                        .size(10.5)
+                                        .color(level_color(disk as f32)),
+                                );
+                            }
+                            if let Some(mem_pct) = stats.mem_pct() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "MEM {mem_pct:.0}% ({}/{})",
+                                        monitor::format_kb_as_gb(stats.mem_used_kb),
+                                        monitor::format_kb_as_gb(stats.mem_total_kb)
+                                    ))
+                                    .size(10.5)
+                                    .color(level_color(mem_pct)),
+                                );
+                            }
+                            if let Some(cpu) = stats.cpu_pct {
+                                ui.label(
+                                    RichText::new(format!("CPU {cpu:.0}%"))
+                                        .size(10.5)
+                                        .strong()
+                                        .color(level_color(cpu)),
+                                );
+                            }
+                        }
+                } else {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  ·  Ctrl+Shift+F 搜索  ·  Ctrl+Shift+S 沉淀",
+                            self.current_theme().name
+                        ))
+                        .size(11.0)
+                        .color(palette.text_muted),
+                    );
+                }
+            });
+        });
+
+        if toggle_monitor {
+            self.monitor_enabled = !self.monitor_enabled;
+            if !self.monitor_enabled {
+                for tab in &mut self.tabs {
+                    tab.monitor = None;
+                }
+            } else {
+                let tx = self.monitor_tx.clone();
+                for tab in &mut self.tabs {
+                    if tab.monitor.is_none()
+                        && let Some(handle) = tab.ssh_handle() {
+                            tab.monitor = Some(TabMonitor::start(
+                                handle,
+                                tab.id,
+                                tx.clone(),
+                                ctx.clone(),
+                            ));
+                        }
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.drain_messages(&ctx);
+        let palette = self.current_palette();
+
+        // Handle OS drag-and-drop files onto the window for SFTP upload
+        let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
+        if !dropped_files.is_empty()
+            && let Some(path) = dropped_files.first().map(|f| f.path().to_path_buf()) {
+                let active = self.active;
+                let tx = self.sftp_tx.clone();
+                if let Some(tab) = self.tabs.get_mut(active) {
+                    let tab_id = tab.id;
+                    if let Some(panel) = tab.sftp.as_mut() {
+                        if panel.open && panel.is_ready() {
+                            panel.start_upload_file(&path, tab_id, &tx, &ctx);
+                        } else {
+                            self.status = "请先打开 SFTP 面板并等待连接就绪后再拖入上传".to_owned();
+                        }
+                    } else if tab.ssh_handle().is_some() {
+                        self.toggle_sftp(&ctx);
+                        self.status = "已打开 SFTP 面板，连接就绪后再次拖入文件即可上传".to_owned();
+                    }
+                }
+            }
+
+        let (
+            new_tab_shortcut,
+            find_shortcut,
+            export_shortcut,
+            settings_shortcut,
+            split_h_shortcut,
+            split_v_shortcut,
+            close_pane_shortcut,
+            tab_cycle,
+            alt_tab_index,
+        ) = ui.input(|input| {
+            let is_macos = cfg!(target_os = "macos");
+            let cmd = input.modifiers.command;
+            let cs = cmd && input.modifiers.shift;
+            let cycle = if input.modifiers.ctrl && input.key_pressed(Key::Tab) {
+                Some(if input.modifiers.shift { -1isize } else { 1isize })
+            } else {
+                None
+            };
+            let alt_idx = if (is_macos && cmd && !input.modifiers.shift)
+                || (!is_macos && input.modifiers.alt && !input.modifiers.ctrl)
+            {
+                [
+                    Key::Num1,
+                    Key::Num2,
+                    Key::Num3,
+                    Key::Num4,
+                    Key::Num5,
+                    Key::Num6,
+                    Key::Num7,
+                    Key::Num8,
+                    Key::Num9,
+                ]
+                .iter()
+                .position(|&k| input.key_pressed(k))
+            } else {
+                None
+            };
+            (
+                (cs || (is_macos && cmd)) && input.key_pressed(Key::T),
+                (cs || (is_macos && cmd)) && input.key_pressed(Key::F),
+                (cs || (is_macos && cmd)) && input.key_pressed(Key::S),
+                cmd && !input.modifiers.shift && input.key_pressed(Key::Comma),
+                (cs || (is_macos && cmd && !input.modifiers.shift)) && input.key_pressed(Key::D),
+                cs && input.key_pressed(Key::E),
+                (cs || (is_macos && cmd)) && input.key_pressed(Key::W),
+                cycle,
+                alt_idx,
+            )
+        });
+
+        let modal_open = self.editing.is_some()
+            || self.editing_snippet.is_some()
+            || self.export_form.is_some()
+            || self.preview_transcript.is_some()
+            || self.pending_host_key.is_some()
+            || self.settings_open
+            || self.io_dialog_open
+            || self.renaming_tab.is_some();
+
+        if new_tab_shortcut {
+            self.open_default_local(&ctx);
+        }
+        if settings_shortcut && self.editing.is_none() {
+            if self.settings_open {
+                self.settings_open = false;
+            } else {
+                self.open_settings();
+            }
+        }
+        if !modal_open {
+            if export_shortcut {
+                self.open_export_transcript();
+            }
+            if let Some(delta) = tab_cycle {
+                self.cycle_tab(delta);
+            }
+            if let Some(idx) = alt_tab_index {
+                self.switch_tab(idx);
+            }
+            if split_h_shortcut {
+                self.split_active_pane(&ctx, SplitDir::Horizontal);
+            }
+            if split_v_shortcut {
+                self.split_active_pane(&ctx, SplitDir::Vertical);
+            }
+            if close_pane_shortcut {
+                let active = self.active;
+                if let Some(pane_id) = self.tabs.get(active).map(|t| t.active_pane) {
+                    self.close_pane(active, pane_id);
+                }
+            }
+            if find_shortcut
+                && let Some(view) = self
+                    .tabs
+                    .get_mut(self.active)
+                    .and_then(|tab| tab.active_terminal_mut())
+                {
+                    view.search.open_and_focus();
+                    if let Ok(term) = view.session.term.lock() {
+                        view.search.update_matches(&term);
+                    }
+                }
+        }
+
+        egui::Panel::top("tabs_bar")
+            .exact_size(38.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.titlebar_bg)
+                    .stroke(Stroke::new(1.0, palette.border_subtle))
+                    .inner_margin(egui::Margin {
+                        left: 4,
+                        right: 4,
+                        top: 4,
+                        bottom: 0,
+                    }),
+            )
+            .show(ui, |ui| self.show_tabs_bar(ui, &ctx, &palette));
+
+        egui::Panel::bottom("status_bar")
+            .exact_size(24.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.titlebar_bg)
+                    .stroke(Stroke::new(1.0, palette.border_subtle))
+                    .inner_margin(egui::Margin::symmetric(10, 2)),
+            )
+            .show(ui, |ui| self.show_status_bar(ui, &ctx, &palette));
+
+        egui::Panel::left("activity_bar")
+            .exact_size(44.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.activity_bg)
+                    .stroke(Stroke::new(1.0, palette.border_subtle))
+                    .inner_margin(egui::Margin::symmetric(3, 4)),
+            )
+            .show(ui, |ui| self.show_activity_bar(ui, &palette));
+
+        if self.settings.sidebar_open {
+            egui::Panel::left("sessions_panel")
+                .resizable(true)
+                .default_size(236.0)
+                .min_size(190.0)
+                .max_size(360.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(palette.sidebar_bg)
+                        .stroke(Stroke::new(1.0, palette.border_subtle))
+                        .inner_margin(egui::Margin::symmetric(10, 10)),
+                )
+                .show(ui, |ui| self.show_sidebar(ui, &ctx, &palette));
+        }
+        self.show_sftp_panel(ui, &ctx, &palette);
+        egui::CentralPanel::no_frame().show(ui, |ui| self.show_active_terminal(ui, &ctx));
+        self.show_profile_editor(&ctx);
+        self.show_snippet_editor(&ctx);
+        self.show_export_transcript_window(&ctx);
+        self.show_transcript_preview_window(&ctx);
+        self.show_host_key_prompt(&ctx);
+        self.show_import_export_window(&ctx);
+        self.show_settings_window(&ctx);
+
+        handle_frameless_resize_and_border(&ctx, &palette);
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        self.current_theme().bg.to_normalized_gamma_f32()
+    }
+}
+
+fn handle_frameless_resize_and_border(ctx: &egui::Context, palette: &UiPalette) {
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    if is_maximized {
+        return;
+    }
+    let rect = ctx.content_rect();
+    // Crisp 1px outer border for the frameless window
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("window_outer_border"),
+    ))
+    .rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(1.0, palette.border),
+        egui::StrokeKind::Inside,
+    );
+
+    let edge = 4.0;
+    let top_edge = 3.0;
+    let pointer = ctx.input(|i| i.pointer.hover_pos());
+    let Some(pos) = pointer else {
+        return;
+    };
+    let left = pos.x <= rect.min.x + edge;
+    let right = pos.x >= rect.max.x - edge;
+    let top = pos.y <= rect.min.y + top_edge;
+    let bottom = pos.y >= rect.max.y - edge;
+
+    let dir = match (left, right, top, bottom) {
+        (true, false, true, false) => Some((egui::ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe)),
+        (false, true, true, false) => Some((egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw)),
+        (true, false, false, true) => Some((egui::ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw)),
+        (false, true, false, true) => Some((egui::ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe)),
+        (true, false, false, false) => Some((egui::ResizeDirection::West, egui::CursorIcon::ResizeHorizontal)),
+        (false, true, false, false) => Some((egui::ResizeDirection::East, egui::CursorIcon::ResizeHorizontal)),
+        (false, false, true, false) => Some((egui::ResizeDirection::North, egui::CursorIcon::ResizeVertical)),
+        (false, false, false, true) => Some((egui::ResizeDirection::South, egui::CursorIcon::ResizeVertical)),
+        _ => None,
+    };
+
+    if let Some((resize_dir, cursor)) = dir {
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(resize_dir));
+        }
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn adjust_font_size(font_size: &mut f32, delta: f32) {
+    *font_size = (*font_size + delta).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+}
+
+fn cell_at(
+    pos: Pos2,
+    origin: Pos2,
+    cw: f32,
+    ch: f32,
+    cols: usize,
+    rows: usize,
+) -> Option<(usize, usize)> {
+    if pos.x < origin.x || pos.y < origin.y {
+        return None;
+    }
+    let col = ((pos.x - origin.x) / cw).floor();
+    let row = ((pos.y - origin.y) / ch).floor();
+    if col < 0.0 || row < 0.0 {
+        return None;
+    }
+    let col = col as usize;
+    let row = row as usize;
+    if col >= cols || row >= rows {
+        return None;
+    }
+    Some((row, col))
+}
+
+fn clamp_cell(
+    pos: Pos2,
+    origin: Pos2,
+    cw: f32,
+    ch: f32,
+    cols: usize,
+    rows: usize,
+) -> (usize, usize) {
+    let col = ((pos.x - origin.x) / cw).floor();
+    let row = ((pos.y - origin.y) / ch).floor();
+    let col = if col < 0.0 {
+        0
+    } else {
+        (col as usize).min(cols - 1)
+    };
+    let row = if row < 0.0 {
+        0
+    } else {
+        (row as usize).min(rows - 1)
+    };
+    (row, col)
+}
+
+fn read_clipboard(clipboard: &mut Option<arboard::Clipboard>) -> Option<String> {
+    if clipboard.is_none() {
+        *clipboard = arboard::Clipboard::new().ok();
+    }
+    clipboard
+        .as_mut()?
+        .get_text()
+        .ok()
+        .map(|text| text.replace("\r\n", "\n"))
+}
+
+fn key_to_lower_letter(key: Key) -> Option<u8> {
+    match key {
+        Key::A => Some(b'a'),
+        Key::B => Some(b'b'),
+        Key::C => Some(b'c'),
+        Key::D => Some(b'd'),
+        Key::E => Some(b'e'),
+        Key::F => Some(b'f'),
+        Key::G => Some(b'g'),
+        Key::H => Some(b'h'),
+        Key::I => Some(b'i'),
+        Key::J => Some(b'j'),
+        Key::K => Some(b'k'),
+        Key::L => Some(b'l'),
+        Key::M => Some(b'm'),
+        Key::N => Some(b'n'),
+        Key::O => Some(b'o'),
+        Key::P => Some(b'p'),
+        Key::Q => Some(b'q'),
+        Key::R => Some(b'r'),
+        Key::S => Some(b's'),
+        Key::T => Some(b't'),
+        Key::U => Some(b'u'),
+        Key::V => Some(b'v'),
+        Key::W => Some(b'w'),
+        Key::X => Some(b'x'),
+        Key::Y => Some(b'y'),
+        Key::Z => Some(b'z'),
+        Key::Space => Some(b' '),
+        _ => None,
+    }
+}

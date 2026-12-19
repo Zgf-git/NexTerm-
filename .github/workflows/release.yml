@@ -1,0 +1,47 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: nexterm-windows-x86_64.zip
+            bin: nexterm.exe
+          - os: macos-latest
+            artifact: nexterm-macos-aarch64.tar.gz
+            bin: nexterm
+          - os: ubuntu-latest
+            artifact: nexterm-linux-x86_64.tar.gz
+            bin: nexterm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libfontconfig1-dev libssl-dev
+      - name: Build release
+        run: cargo build --release
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path target/release/${{ matrix.bin }}, README.md, LICENSE -DestinationPath ${{ matrix.artifact }}
+      - name: Package Unix
+        if: runner.os != 'Windows'
+        run: tar -czf ${{ matrix.artifact }} -C target/release ${{ matrix.bin }} -C ../.. README.md LICENSE
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.artifact }}
+          generate_release_notes: true

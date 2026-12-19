@@ -1,0 +1,21 @@
+[package]
+name = "nexterm"
+version = "0.1.0"
+edition = "2024"
+description = "A fast, modern, pure-Rust cross-platform terminal emulator with SSH, SFTP, live server monitoring, and AI Agent session transcript resume."
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Zgf-git/NexTerm-"
+
+[dependencies]
+alacritty_terminal = "0.26.0"
+arboard = "3.7.0"
+dirs = "7.0.0"
+eframe = "0.38.1"
+fontdb = "0.24.0"
+keyring = "4.2.0"
+portable-pty = "0.9.0"
+russh = "0.66.2"
+russh-sftp = "4.0.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["fs", "io-util", "net", "rt-multi-thread", "sync", "time"] }
