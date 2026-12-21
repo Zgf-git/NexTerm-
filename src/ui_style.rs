@@ -137,6 +137,8 @@ impl UiPalette {
 
         visuals.selection.bg_fill = self.accent_soft;
         visuals.selection.stroke = Stroke::new(1.0, self.accent);
+        visuals.slider_trailing_fill = true;
+        visuals.handle_shape = egui::style::HandleShape::Circle;
 
         visuals.widgets.noninteractive.bg_fill = self.sidebar_bg;
         visuals.widgets.noninteractive.weak_bg_fill = self.sidebar_bg;
@@ -144,9 +146,9 @@ impl UiPalette {
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.text_secondary);
         visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
 
-        visuals.widgets.inactive.bg_fill = self.surface_bg;
+        visuals.widgets.inactive.bg_fill = self.input_bg;
         visuals.widgets.inactive.weak_bg_fill = self.surface_bg;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, self.border_subtle);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, self.border);
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, self.text_primary);
         visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
 
@@ -175,6 +177,8 @@ impl UiPalette {
         ctx.all_styles_mut(|style| {
             style.spacing.item_spacing = vec2(6.0, 4.0);
             style.spacing.button_padding = vec2(10.0, 5.0);
+            style.spacing.slider_width = 136.0;
+            style.spacing.slider_rail_height = 6.0;
             style.spacing.window_margin = Margin::same(16);
             style.spacing.menu_margin = Margin::same(6);
             style.spacing.indent = 12.0;

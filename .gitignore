@@ -3,3 +3,25 @@
 *.zip
 .DS_Store
 Thumbs.db
+
+# SSH private keys and credentials — never commit these
+*.pem
+*.key
+*.ppk
+*.pub
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+id_ecdsa
+id_ecdsa.*
+known_hosts
+authorized_keys
+.env
+
+# Local app data (normally lives in the OS config dir, ignored as a safeguard)
+sessions.json
+settings.json
+snippets.json
+keys/
+transcripts/

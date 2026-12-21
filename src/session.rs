@@ -375,8 +375,15 @@ impl Session {
                 }
             }
             AuthKind::Key { path } => {
-                let key = load_secret_key(&path, secret.as_deref())
-                    .map_err(|e| format!("读取私钥失败: {e}"))?;
+                let resolved_path = crate::keys::expand_key_path(&path);
+                if !resolved_path.is_file() {
+                    return Err(format!(
+                        "找不到私钥文件: {}（请重新上传或选择私钥）",
+                        resolved_path.display()
+                    ));
+                }
+                let key = load_secret_key(&resolved_path, secret.as_deref())
+                    .map_err(|e| format!("读取私钥失败 ({}): {e}", resolved_path.display()))?;
                 let hash = handle
                     .best_supported_rsa_hash()
                     .await

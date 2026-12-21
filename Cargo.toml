@@ -14,6 +14,7 @@ eframe = "0.38.1"
 fontdb = "0.24.0"
 keyring = "4.2.0"
 portable-pty = "0.9.0"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 russh = "0.66.2"
 russh-sftp = "4.0.0"
 serde = { version = "1.0.230", features = ["derive"] }

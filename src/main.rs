@@ -2,8 +2,10 @@
 
 mod app;
 mod fonts;
+mod highlight;
 mod i18n;
 mod icon;
+mod keys;
 mod layout;
 mod monitor;
 mod profiles;

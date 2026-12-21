@@ -7,14 +7,16 @@ use alacritty_terminal::index::{Column, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{TermMode, point_to_viewport, viewport_to_point};
-use alacritty_terminal::vte::ansi::CursorShape;
+use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Event, FontId, ImeEvent, Key, Layout, Modifiers,
     PointerButton, Pos2, Rect, RichText, Sense, Stroke, TextEdit, vec2,
 };
 
 use crate::fonts;
+use crate::highlight;
 use crate::i18n::Lang;
+use crate::keys::{self, KeySource, SavedKey};
 use crate::layout::{self, PaneNode, SplitDir};
 use crate::monitor::{self, MonitorMsg, TabMonitor};
 use crate::profiles::{self, AuthKind, Profile, SessionKind};
@@ -43,6 +45,7 @@ struct SshConnectMsg {
 
 struct Pane {
     id: u64,
+    profile: Profile,
     state: PaneState,
 }
 
@@ -52,12 +55,16 @@ enum PaneState {
     Terminal(Box<TerminalView>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PaneAction {
     None,
     Split(SplitDir),
     ClosePane,
     ExportTranscript,
+    CopyAiDebug,
+    ToggleAutoRecord,
+    Reconnect,
+    OpenUrl(String),
 }
 
 struct Tab {
@@ -66,18 +73,24 @@ struct Tab {
     panes: Vec<Pane>,
     layout: PaneNode,
     active_pane: u64,
+    broadcast_input: bool,
     sftp: Option<SftpPanel>,
     monitor: Option<TabMonitor>,
 }
 
 impl Tab {
-    fn single(id: u64, title: String, pane_id: u64, state: PaneState) -> Self {
+    fn single(id: u64, title: String, pane_id: u64, profile: Profile, state: PaneState) -> Self {
         Self {
             id,
             title,
-            panes: vec![Pane { id: pane_id, state }],
+            panes: vec![Pane {
+                id: pane_id,
+                profile,
+                state,
+            }],
             layout: PaneNode::Leaf(pane_id),
             active_pane: pane_id,
+            broadcast_input: false,
             sftp: None,
             monitor: None,
         }
@@ -141,10 +154,15 @@ struct TerminalView {
     click_count: u8,
     search: SearchState,
     needs_focus: bool,
+    auto_record: bool,
+    auto_record_path: Option<std::path::PathBuf>,
+    auto_record_last_flush: Instant,
+    auto_record_sig: (usize, u64),
+    broadcast_buf: Vec<u8>,
 }
 
 impl TerminalView {
-    fn new(session: Session, pane_id: u64, font_size: f32) -> Self {
+    fn new(session: Session, pane_id: u64, font_size: f32, auto_record: bool) -> Self {
         Self {
             egui_id: egui::Id::unique(("terminal", pane_id)),
             session,
@@ -162,7 +180,89 @@ impl TerminalView {
             click_count: 0,
             search: SearchState::default(),
             needs_focus: true,
+            auto_record,
+            auto_record_path: None,
+            auto_record_last_flush: Instant::now(),
+            auto_record_sig: (0, 0),
+            broadcast_buf: Vec::new(),
         }
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.session.write(bytes);
+        self.broadcast_buf.extend_from_slice(bytes);
+    }
+
+    fn maybe_flush_auto_record(
+        &mut self,
+        dir: &std::path::Path,
+        title: &str,
+        force: bool,
+    ) -> Result<bool, String> {
+        if !self.auto_record {
+            return Ok(false);
+        }
+        if !force && self.auto_record_last_flush.elapsed() < Duration::from_secs(4) {
+            return Ok(false);
+        }
+        self.auto_record_last_flush = Instant::now();
+        let lines = match self.session.term.lock() {
+            Ok(term) => transcript::extract_lines(&term),
+            Err(_) => return Ok(false),
+        };
+        if lines.is_empty() {
+            return Ok(false);
+        }
+        // Lightweight FNV-1a signature over line count + last 6 lines
+        let mut hash: u64 = 0xcbf29ce484222325;
+        let tail_start = lines.len().saturating_sub(6);
+        for line in &lines[tail_start..] {
+            for b in line.as_bytes() {
+                hash ^= *b as u64;
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            hash ^= 0xff;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        let sig = (lines.len(), hash);
+        if !force && sig == self.auto_record_sig {
+            return Ok(false);
+        }
+        self.auto_record_sig = sig;
+        let path = self
+            .auto_record_path
+            .get_or_insert_with(|| transcript::make_auto_transcript_path(dir, title))
+            .clone();
+        let source = if self.session.ssh_handle().is_some() {
+            "SSH"
+        } else {
+            "本地终端"
+        };
+        transcript::write_auto_transcript(&path, title, source, lines)?;
+        Ok(true)
+    }
+
+    fn extract_viewport_row_chars(&self, target_row: usize) -> Vec<char> {
+        let mut row_chars = vec![' '; self.cols];
+        let Ok(term) = self.session.term.lock() else {
+            return row_chars;
+        };
+        let content = term.renderable_content();
+        let start = target_row * self.cols;
+        let end = start + self.cols;
+        for (idx, item) in content.display_iter.enumerate() {
+            if idx < start {
+                continue;
+            }
+            if idx >= end {
+                break;
+            }
+            row_chars[idx - start] = item.cell.c;
+        }
+        row_chars
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -174,6 +274,8 @@ impl TerminalView {
         theme: &Theme,
         default_font_size: f32,
         line_height: f32,
+        log_highlight: bool,
+        lang: Lang,
         clipboard: &mut Option<arboard::Clipboard>,
         allow_input: bool,
         is_active_pane: bool,
@@ -238,10 +340,54 @@ impl TerminalView {
             self.rows = rows;
         }
 
-        self.paint_terminal(&painter, content_rect, theme, &font_id, cell_w, cell_h, text_y_offset);
+        self.paint_terminal(
+            &painter,
+            content_rect,
+            theme,
+            &font_id,
+            cell_w,
+            cell_h,
+            text_y_offset,
+            log_highlight,
+        );
 
         let mut menu_open = false;
         let mut pane_action = PaneAction::None;
+
+        // Ctrl/Cmd + Hover URL highlight & Ctrl/Cmd + Click to open in browser
+        let mut hovered_url: Option<(usize, usize, usize, String)> = None;
+        let (pointer_pos, cmd_held_for_url) = ui.input(|i| {
+            (
+                i.pointer.hover_pos(),
+                i.modifiers.command || i.modifiers.ctrl,
+            )
+        });
+        if allow_input
+            && cmd_held_for_url
+            && let Some(pos) = pointer_pos
+            && content_rect.contains(pos)
+            && let Some((row, col)) = cell_at(pos, content_rect.min, cell_w, cell_h, self.cols, self.rows)
+        {
+            let row_chars = self.extract_viewport_row_chars(row);
+            if let Some((start_col, end_col, url)) = highlight::find_url_at_col(&row_chars, col) {
+                let palette = UiPalette::from_theme(theme);
+                let y = content_rect.min.y + (row as f32 + 1.0) * cell_h - 1.5;
+                let x1 = content_rect.min.x + start_col as f32 * cell_w;
+                let x2 = content_rect.min.x + end_col as f32 * cell_w;
+                painter.line_segment(
+                    [Pos2::new(x1, y), Pos2::new(x2, y)],
+                    Stroke::new(1.5, palette.accent),
+                );
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                hovered_url = Some((row, start_col, end_col, url));
+            }
+        }
+        if let Some((_, _, _, ref url)) = hovered_url
+            && response.clicked()
+        {
+            pane_action = PaneAction::OpenUrl(url.clone());
+        }
+
         let has_selection = self
             .session
             .term
@@ -252,68 +398,115 @@ impl TerminalView {
         response.context_menu(|ui| {
             menu_open = true;
             if ui
-                .add_enabled(has_selection, egui::Button::new("复制 (Ctrl+Shift+C)"))
+                .add_enabled(
+                    has_selection,
+                    egui::Button::new(lang.tr("复制 (Ctrl+Shift+C)", "Copy (Ctrl+Shift+C)")),
+                )
                 .clicked()
             {
                 self.copy_selection(ctx);
                 self.needs_focus = true;
                 ui.close();
             }
-            if ui.button("粘贴 (Ctrl+Shift+V)").clicked() {
+            if ui
+                .add_enabled(
+                    has_selection,
+                    egui::Button::new(lang.tr(
+                        "复制为 AI 排障上下文",
+                        "Copy as AI Debug Context",
+                    )),
+                )
+                .clicked()
+            {
+                pane_action = PaneAction::CopyAiDebug;
+                self.needs_focus = true;
+                ui.close();
+            }
+            if ui
+                .button(lang.tr("粘贴 (Ctrl+Shift+V)", "Paste (Ctrl+Shift+V)"))
+                .clicked()
+            {
                 if let Some(text) = read_clipboard(clipboard) {
                     self.paste_text(&text);
                 }
                 self.needs_focus = true;
                 ui.close();
             }
-            if ui.button("全选").clicked() {
+            if ui.button(lang.tr("全选", "Select All")).clicked() {
                 self.select_all();
                 self.needs_focus = true;
                 ui.close();
             }
             ui.separator();
-            if ui.button("搜索… (Ctrl+Shift+F)").clicked() {
+            if ui
+                .button(lang.tr("搜索… (Ctrl+Shift+F)", "Find… (Ctrl+Shift+F)"))
+                .clicked()
+            {
                 self.search.open_and_focus();
                 if let Ok(term) = self.session.term.lock() {
                     self.search.update_matches(&term);
                 }
                 ui.close();
             }
-            if ui.button("清屏 (Ctrl+L)").clicked() {
+            if ui.button(lang.tr("清屏 (Ctrl+L)", "Clear (Ctrl+L)")).clicked() {
                 if let Ok(mut term) = self.session.term.lock() {
                     term.scroll_display(Scroll::Bottom);
                 }
-                self.session.write(b"\x0c");
+                self.write_bytes(b"\x0c");
                 self.needs_focus = true;
                 ui.close();
             }
-            if ui.button("导出会话记录… (Ctrl+Shift+S)").clicked() {
+            if ui
+                .button(lang.tr(
+                    "导出会话记录… (Ctrl+Shift+S)",
+                    "Export Transcript… (Ctrl+Shift+S)",
+                ))
+                .clicked()
+            {
                 pane_action = PaneAction::ExportTranscript;
                 ui.close();
             }
+            let rec_label = if self.auto_record {
+                lang.tr("● 关闭自动持续沉淀", "● Stop Auto-Recording")
+            } else {
+                lang.tr("○ 开启自动持续沉淀", "○ Start Auto-Recording")
+            };
+            if ui.button(rec_label).clicked() {
+                pane_action = PaneAction::ToggleAutoRecord;
+                ui.close();
+            }
             ui.separator();
-            if ui.button("向右分屏 (Ctrl+Shift+D)").clicked() {
+            if ui
+                .button(lang.tr("向右分屏 (Ctrl+Shift+D)", "Split Right (Ctrl+Shift+D)"))
+                .clicked()
+            {
                 pane_action = PaneAction::Split(SplitDir::Horizontal);
                 ui.close();
             }
-            if ui.button("向下分屏 (Ctrl+Shift+E)").clicked() {
+            if ui
+                .button(lang.tr("向下分屏 (Ctrl+Shift+E)", "Split Down (Ctrl+Shift+E)"))
+                .clicked()
+            {
                 pane_action = PaneAction::Split(SplitDir::Vertical);
                 ui.close();
             }
-            if ui.button("关闭当前窗格 (Ctrl+Shift+W)").clicked() {
+            if ui
+                .button(lang.tr("关闭当前窗格 (Ctrl+Shift+W)", "Close Pane (Ctrl+Shift+W)"))
+                .clicked()
+            {
                 pane_action = PaneAction::ClosePane;
                 ui.close();
             }
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label(format!("字号 {:.0}px", self.font_size));
+                ui.label(format!("{} {:.0}px", lang.tr("字号", "Font"), self.font_size));
                 if ui.small_button("−").clicked() {
                     adjust_font_size(&mut self.font_size, -1.0);
                 }
                 if ui.small_button("+").clicked() {
                     adjust_font_size(&mut self.font_size, 1.0);
                 }
-                if ui.small_button("重置").clicked() {
+                if ui.small_button(lang.tr("重置", "Reset")).clicked() {
                     self.font_size = default_font_size;
                 }
             });
@@ -368,7 +561,7 @@ impl TerminalView {
 
         let search_bar_focused = self.show_search_bar(ctx, rect, &UiPalette::from_theme(theme));
 
-        if has_focus && allow_input && !menu_open && !search_bar_focused {
+        if has_focus && allow_input && !menu_open && !search_bar_focused && hovered_url.is_none() {
             let events = ui.input(|input| input.events.clone());
             for event in &events {
                 self.handle_event(
@@ -423,13 +616,46 @@ impl TerminalView {
         }
 
         if self.session.exited.load(Ordering::SeqCst) {
-            painter.text(
-                rect.max - vec2(10.0, 8.0),
-                Align2::RIGHT_BOTTOM,
-                "进程已退出",
-                FontId::proportional(12.0),
-                Color32::from_rgb(150, 150, 150),
-            );
+            let palette = UiPalette::from_theme(theme);
+            let banner_pos = Pos2::new(rect.center().x, rect.min.y + 10.0);
+            egui::Area::new(egui::Id::unique(("reconnect_banner", self.egui_id)))
+                .order(egui::Order::Foreground)
+                .pivot(Align2::CENTER_TOP)
+                .fixed_pos(banner_pos)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .fill(palette.surface_bg)
+                        .stroke(Stroke::new(1.0, palette.warning))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                ui.label(
+                                    RichText::new(lang.tr(
+                                        "会话已断开 / 已退出",
+                                        "Session disconnected / exited",
+                                    ))
+                                    .size(12.0)
+                                    .color(palette.text_primary),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(lang.tr("一键重连", "Reconnect"))
+                                                .size(12.0)
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(palette.accent)
+                                        .corner_radius(CornerRadius::same(5)),
+                                    )
+                                    .clicked()
+                                {
+                                    pane_action = PaneAction::Reconnect;
+                                }
+                            });
+                        });
+                });
         }
 
         (clicked, pane_action)
@@ -445,6 +671,7 @@ impl TerminalView {
         cw: f32,
         ch: f32,
         text_y_offset: f32,
+        log_highlight: bool,
     ) {
         let origin = rect.min;
         let cols = self.cols;
@@ -454,6 +681,24 @@ impl TerminalView {
             Ok(term) => term,
             Err(_) => return,
         };
+        // Pre-scan visible rows for log keyword highlights if enabled.
+        let mut row_highlights: Vec<Vec<Option<Color32>>> = Vec::new();
+        if log_highlight {
+            let content = term.renderable_content();
+            let mut row_chars = vec![vec![' '; cols]; rows];
+            for (index, item) in content.display_iter.enumerate() {
+                let r = index / cols;
+                let c = index % cols;
+                if r >= rows {
+                    break;
+                }
+                row_chars[r][c] = item.cell.c;
+            }
+            row_highlights = row_chars
+                .iter()
+                .map(|r| highlight::scan_log_highlights(r))
+                .collect();
+        }
         let content = term.renderable_content();
         let colors = content.colors;
 
@@ -471,6 +716,17 @@ impl TerminalView {
 
             let mut fg = theme.resolve(cell.fg, colors, flags.contains(Flags::BOLD));
             let mut bg = theme.resolve(cell.bg, colors, false);
+            if log_highlight
+                && matches!(cell.fg, AnsiColor::Named(NamedColor::Foreground))
+                && !flags.contains(Flags::INVERSE)
+                && let Some(hl) = row_highlights
+                    .get(row)
+                    .and_then(|r| r.get(col))
+                    .copied()
+                    .flatten()
+            {
+                fg = hl;
+            }
             if flags.contains(Flags::INVERSE) {
                 std::mem::swap(&mut fg, &mut bg);
             }
@@ -760,18 +1016,18 @@ impl TerminalView {
     ) {
         match event {
             Event::Text(text) => {
-                self.session.write(text.as_bytes());
+                self.write_bytes(text.as_bytes());
             }
             Event::Paste(text) => {
                 self.paste_text(text);
             }
             Event::Copy => {
                 if !self.copy_selection(ctx) {
-                    self.session.write(b"\x03");
+                    self.write_bytes(b"\x03");
                 }
             }
             Event::Cut => {
-                self.session.write(b"\x18");
+                self.write_bytes(b"\x18");
             }
             Event::Ime(ImeEvent::Preedit { text, .. }) => {
                 self.preedit = text.clone();
@@ -779,7 +1035,7 @@ impl TerminalView {
             }
             Event::Ime(ImeEvent::Commit(text)) => {
                 self.preedit.clear();
-                self.session.write(text.as_bytes());
+                self.write_bytes(text.as_bytes());
                 ctx.request_repaint();
             }
             Event::Ime(_) => {}
@@ -908,11 +1164,11 @@ impl TerminalView {
             .map(|term| term.mode().contains(TermMode::BRACKETED_PASTE))
             .unwrap_or(false);
         if bracketed {
-            self.session.write(b"\x1b[200~");
-            self.session.write(text.as_bytes());
-            self.session.write(b"\x1b[201~");
+            self.write_bytes(b"\x1b[200~");
+            self.write_bytes(text.as_bytes());
+            self.write_bytes(b"\x1b[201~");
         } else {
-            self.session.write(text.as_bytes());
+            self.write_bytes(text.as_bytes());
         }
     }
 
@@ -947,11 +1203,14 @@ impl TerminalView {
                     adjust_font_size(&mut self.font_size, 1.0);
                     return;
                 }
-                Key::D | Key::E | Key::W | Key::T | Key::S | Key::Tab => {
+                Key::D | Key::E | Key::W | Key::T | Key::S | Key::P | Key::Tab => {
                     return;
                 }
                 _ => {}
             }
+        }
+        if modifiers.command && !modifiers.shift && !modifiers.alt && key == Key::K {
+            return;
         }
         if modifiers.ctrl && key == Key::Tab {
             return;
@@ -1003,7 +1262,7 @@ impl TerminalView {
         if modifiers.ctrl && !modifiers.shift && !modifiers.alt
             && let Some(letter) = key_to_lower_letter(key) {
                 let code = letter & 0x1f;
-                self.session.write(&[code]);
+                self.write_bytes(&[code]);
                 return;
             }
 
@@ -1075,7 +1334,7 @@ impl TerminalView {
         };
 
         if let Some(seq) = seq {
-            self.session.write(seq);
+            self.write_bytes(seq);
         }
     }
 }
@@ -1176,9 +1435,9 @@ impl ProfileForm {
                 .filter(|port: &u16| *port > 0)
                 .ok_or_else(|| "端口必须是 1-65535 的数字".to_owned())?;
             let auth = if self.use_key {
-                let path = self.key_path.trim();
+                let path = self.key_path.trim().trim_matches('"');
                 if path.is_empty() {
-                    return Err("私钥路径不能为空".to_owned());
+                    return Err("私钥路径不能为空，请选择或上传私钥".to_owned());
                 }
                 AuthKind::Key {
                     path: path.to_owned(),
@@ -1288,6 +1547,49 @@ impl SnippetForm {
     }
 }
 
+#[derive(Default)]
+struct KeyVaultState {
+    open: bool,
+    keys: Vec<SavedKey>,
+    loaded: bool,
+    paste_name: String,
+    paste_content: String,
+    message: String,
+    is_error: bool,
+}
+
+#[derive(Default)]
+struct CommandPaletteState {
+    open: bool,
+    query: String,
+    selected: usize,
+    focus_input: bool,
+}
+
+#[derive(Clone)]
+enum PaletteAction {
+    OpenProfile(usize),
+    RunSnippet(usize),
+    NewLocal,
+    Split(SplitDir),
+    ToggleBroadcast,
+    ToggleAutoRecord,
+    ToggleLogHighlight,
+    ExportTranscript,
+    ToggleSftp,
+    SwitchTheme(&'static str),
+    ToggleLanguage,
+    OpenKeyVault,
+    OpenSettings,
+}
+
+struct PaletteItem {
+    title: String,
+    subtitle: String,
+    keywords: String,
+    action: PaletteAction,
+}
+
 pub struct App {
     profiles: Vec<Profile>,
     snippets: Vec<Snippet>,
@@ -1304,6 +1606,8 @@ pub struct App {
     export_form: Option<TranscriptExportForm>,
     preview_transcript: Option<TranscriptPreview>,
     pending_host_key: Option<HostKeyPrompt>,
+    key_vault: KeyVaultState,
+    command_palette: CommandPaletteState,
     settings: Settings,
     settings_open: bool,
     available_fonts: Vec<String>,
@@ -1370,6 +1674,8 @@ impl App {
             export_form: None,
             preview_transcript: None,
             pending_host_key: None,
+            key_vault: KeyVaultState::default(),
+            command_palette: CommandPaletteState::default(),
             settings,
             settings_open: false,
             available_fonts: Vec::new(),
@@ -1504,6 +1810,7 @@ impl App {
         self.next_tab_id += 1;
         let pane_id = self.alloc_pane_id();
         let default_font_size = self.settings.font_size;
+        let auto_record = self.settings.auto_record;
 
         match &profile.kind {
             SessionKind::Local { shell } => {
@@ -1512,12 +1819,19 @@ impl App {
                         session,
                         pane_id,
                         default_font_size,
+                        auto_record,
                     ))),
                     Err(error) => PaneState::Failed {
                         error: format!("启动本地终端失败: {error}"),
                     },
                 };
-                self.tabs.push(Tab::single(id, profile.name.clone(), pane_id, state));
+                self.tabs.push(Tab::single(
+                    id,
+                    profile.name.clone(),
+                    pane_id,
+                    profile.clone(),
+                    state,
+                ));
                 self.active = self.tabs.len() - 1;
             }
             SessionKind::Ssh {
@@ -1533,14 +1847,26 @@ impl App {
                     let state = PaneState::Failed {
                         error: "这个会话还没有保存密码，请先在左侧“会话”中编辑它并填写密码。".to_owned(),
                     };
-                    self.tabs.push(Tab::single(id, profile.name.clone(), pane_id, state));
+                    self.tabs.push(Tab::single(
+                        id,
+                        profile.name.clone(),
+                        pane_id,
+                        profile.clone(),
+                        state,
+                    ));
                     self.active = self.tabs.len() - 1;
                     return;
                 }
                 let state = PaneState::Connecting {
                     detail: format!("{username}@{host}:{port}"),
                 };
-                self.tabs.push(Tab::single(id, profile.name.clone(), pane_id, state));
+                self.tabs.push(Tab::single(
+                    id,
+                    profile.name.clone(),
+                    pane_id,
+                    profile.clone(),
+                    state,
+                ));
                 self.active = self.tabs.len() - 1;
 
                 let ctx2 = ctx.clone();
@@ -1578,16 +1904,138 @@ impl App {
         }
     }
 
+    fn reconnect_pane(&mut self, ctx: &egui::Context, tab_idx: usize, pane_id: u64) {
+        let Some((tab_id, profile)) = self.tabs.get(tab_idx).and_then(|tab| {
+            tab.panes
+                .iter()
+                .find(|p| p.id == pane_id)
+                .map(|p| (tab.id, p.profile.clone()))
+        }) else {
+            return;
+        };
+        let default_font_size = self.settings.font_size;
+        let auto_record = self.settings.auto_record;
+        let transcript_dir =
+            transcript::resolve_transcript_dir(self.settings.transcript_dir.as_deref());
+
+        // Flush existing auto-record before replacing the session.
+        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            let title = tab.title.clone();
+            if let Some(pane) = tab.panes.iter_mut().find(|p| p.id == pane_id)
+                && let PaneState::Terminal(view) = &mut pane.state
+            {
+                let _ = view.maybe_flush_auto_record(&transcript_dir, &title, true);
+            }
+        }
+
+        match &profile.kind {
+            SessionKind::Local { shell } => {
+                let state = match Session::spawn_local(ctx, 80, 24, shell.as_deref()) {
+                    Ok(session) => PaneState::Terminal(Box::new(TerminalView::new(
+                        session,
+                        pane_id,
+                        default_font_size,
+                        auto_record,
+                    ))),
+                    Err(error) => PaneState::Failed {
+                        error: format!("启动本地终端失败: {error}"),
+                    },
+                };
+                if let Some(tab) = self.tabs.get_mut(tab_idx)
+                    && let Some(pane) = tab.panes.iter_mut().find(|p| p.id == pane_id)
+                {
+                    pane.state = state;
+                    tab.focus_active();
+                }
+                self.status = self.lang().tr("已重启本地终端", "Local terminal restarted").to_owned();
+            }
+            SessionKind::Ssh {
+                host,
+                port,
+                username,
+                auth,
+                keepalive_secs,
+                local_forwards,
+            } => {
+                let secret = profiles::load_secret(&profile.name);
+                if matches!(auth, AuthKind::Password) && secret.is_none() {
+                    if let Some(tab) = self.tabs.get_mut(tab_idx)
+                        && let Some(pane) = tab.panes.iter_mut().find(|p| p.id == pane_id)
+                    {
+                        pane.state = PaneState::Failed {
+                            error: "这个会话还没有保存密码，请先在左侧“会话”中编辑它并填写密码。".to_owned(),
+                        };
+                    }
+                    return;
+                }
+                if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                    tab.sftp = None;
+                    tab.monitor = None;
+                    if let Some(pane) = tab.panes.iter_mut().find(|p| p.id == pane_id) {
+                        pane.state = PaneState::Connecting {
+                            detail: format!("{username}@{host}:{port}"),
+                        };
+                    }
+                }
+                self.status = format!(
+                    "{} {username}@{host}:{port}…",
+                    self.lang().tr("正在重连", "Reconnecting to")
+                );
+
+                let ctx2 = ctx.clone();
+                let tx = self.ssh_tx.clone();
+                let hk_tx = self.host_key_tx.clone();
+                let host = host.clone();
+                let port = *port;
+                let username = username.clone();
+                let auth = auth.clone();
+                let keepalive_secs = *keepalive_secs;
+                let local_forwards = local_forwards.clone();
+                crate::session::runtime().spawn(async move {
+                    let result = Session::spawn_ssh(
+                        ctx2.clone(),
+                        80,
+                        24,
+                        &host,
+                        port,
+                        &username,
+                        auth,
+                        secret,
+                        keepalive_secs,
+                        local_forwards,
+                        hk_tx,
+                    )
+                    .await;
+                    let _ = tx.send(SshConnectMsg {
+                        tab_id,
+                        pane_id,
+                        result,
+                    });
+                    ctx2.request_repaint();
+                });
+            }
+        }
+    }
+
     fn split_pane(&mut self, ctx: &egui::Context, tab_idx: usize, target_pane: u64, dir: SplitDir) {
         let new_pane_id = self.alloc_pane_id();
         let split_id = self.alloc_pane_id();
         let shell = self.settings.default_shell.clone();
         let default_font_size = self.settings.font_size;
+        let auto_record = self.settings.auto_record;
+        let local_profile = Profile {
+            name: "本地终端".to_owned(),
+            group: None,
+            kind: SessionKind::Local {
+                shell: shell.clone(),
+            },
+        };
         let state = match Session::spawn_local(ctx, 80, 24, shell.as_deref()) {
             Ok(session) => PaneState::Terminal(Box::new(TerminalView::new(
                 session,
                 new_pane_id,
                 default_font_size,
+                auto_record,
             ))),
             Err(error) => PaneState::Failed {
                 error: format!("启动本地终端失败: {error}"),
@@ -1597,6 +2045,7 @@ impl App {
             && tab.layout.split_leaf(target_pane, new_pane_id, split_id, dir) {
                 tab.panes.push(Pane {
                     id: new_pane_id,
+                    profile: local_profile,
                     state,
                 });
                 tab.active_pane = new_pane_id;
@@ -1613,8 +2062,19 @@ impl App {
     }
 
     fn close_pane(&mut self, tab_idx: usize, pane_id: u64) {
+        let transcript_dir =
+            transcript::resolve_transcript_dir(self.settings.transcript_dir.as_deref());
         let remove_whole_tab = if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            let title = tab.title.clone();
+            if let Some(pane) = tab.panes.iter_mut().find(|p| p.id == pane_id)
+                && let PaneState::Terminal(view) = &mut pane.state
+            {
+                let _ = view.maybe_flush_auto_record(&transcript_dir, &title, true);
+            }
             tab.panes.retain(|p| p.id != pane_id);
+            if tab.panes.len() <= 1 {
+                tab.broadcast_input = false;
+            }
             let old_layout = std::mem::replace(&mut tab.layout, PaneNode::Leaf(0));
             match old_layout.remove_leaf(pane_id) {
                 Some(new_layout) => {
@@ -1655,6 +2115,7 @@ impl App {
 
     fn drain_messages(&mut self, ctx: &egui::Context) {
         let default_font_size = self.settings.font_size;
+        let auto_record = self.settings.auto_record;
         while let Ok(message) = self.ssh_rx.try_recv() {
             if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == message.tab_id)
                 && let Some(pane) = tab.panes.iter_mut().find(|p| p.id == message.pane_id) {
@@ -1672,7 +2133,12 @@ impl App {
                                         ctx.clone(),
                                     ));
                                 }
-                            let view = TerminalView::new(session, pane.id, default_font_size);
+                            let view = TerminalView::new(
+                                session,
+                                pane.id,
+                                default_font_size,
+                                auto_record,
+                            );
                             pane.state = PaneState::Terminal(Box::new(view));
                         }
                         Err(error) => {
@@ -2251,6 +2717,14 @@ impl App {
     fn close_tab(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
+        }
+        let transcript_dir =
+            transcript::resolve_transcript_dir(self.settings.transcript_dir.as_deref());
+        let title = self.tabs[index].title.clone();
+        for pane in &mut self.tabs[index].panes {
+            if let PaneState::Terminal(view) = &mut pane.state {
+                let _ = view.maybe_flush_auto_record(&transcript_dir, &title, true);
+            }
         }
         let removed_id = self.tabs[index].id;
         if self
@@ -3606,6 +4080,15 @@ impl App {
     }
 
     fn show_profile_editor(&mut self, ctx: &egui::Context) {
+        if self.editing.is_some() && !self.key_vault.loaded {
+            self.key_vault.keys = keys::list_saved_keys();
+            self.key_vault.loaded = true;
+        }
+        let saved_keys = self.key_vault.keys.clone();
+        let mut open_vault = false;
+        let mut import_path_to_vault: Option<String> = None;
+        let mut import_cancelled = false;
+
         let (save, cancel) = {
             let Some(form) = self.editing.as_mut() else {
                 return;
@@ -3677,11 +4160,85 @@ impl App {
                                 ui.end_row();
 
                                 if form.use_key {
+                                    ui.label("已保存密钥");
+                                    ui.horizontal(|ui| {
+                                        let current_match = saved_keys
+                                            .iter()
+                                            .find(|k| k.path.to_string_lossy() == form.key_path.trim())
+                                            .map(|k| k.name.as_str())
+                                            .unwrap_or("从密钥库快速选择…");
+                                        egui::ComboBox::from_id_salt("profile_saved_key_combo")
+                                            .selected_text(current_match)
+                                            .width(172.0)
+                                            .show_ui(ui, |ui| {
+                                                if saved_keys.is_empty() {
+                                                    ui.label(
+                                                        RichText::new("暂无已保存私钥，点右侧「密钥库」上传")
+                                                            .small()
+                                                            .weak(),
+                                                    );
+                                                } else {
+                                                    for k in &saved_keys {
+                                                        let p_str = k.path.to_string_lossy().into_owned();
+                                                        let tag = match k.source {
+                                                            KeySource::Managed => format!("[库] {}", k.name),
+                                                            KeySource::SystemSsh => k.name.clone(),
+                                                        };
+                                                        let selected = form.key_path.trim() == p_str;
+                                                        if ui.selectable_label(selected, tag).clicked() {
+                                                            form.key_path = p_str;
+                                                            form.error.clear();
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        if ui
+                                            .button("密钥库…")
+                                            .on_hover_text("上传、粘贴或管理已保存的 SSH 私钥")
+                                            .clicked()
+                                        {
+                                            open_vault = true;
+                                        }
+                                    });
+                                    ui.end_row();
+
                                     ui.label("私钥路径");
-                                    ui.add(
-                                        TextEdit::singleline(&mut form.key_path)
-                                            .desired_width(240.0),
-                                    );
+                                    ui.vertical(|ui| {
+                                        ui.add(
+                                            TextEdit::singleline(&mut form.key_path)
+                                                .desired_width(240.0)
+                                                .hint_text("选择本地私钥文件，或直接上传到密钥库"),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .small_button("选择文件…")
+                                                .on_hover_text("从电脑选择 .pem / id_ed25519 / id_rsa 等私钥文件")
+                                                .clicked()
+                                                && let Some(picked) = keys::pick_key_file_dialog()
+                                            {
+                                                form.key_path = picked.to_string_lossy().into_owned();
+                                                form.error.clear();
+                                            }
+                                            if ui
+                                                .small_button("上传并保存到密钥库")
+                                                .on_hover_text("将选中的私钥复制到 NexTerm 密钥库永久保存，后续可直接下拉复用")
+                                                .clicked()
+                                            {
+                                                if form.key_path.trim().is_empty() {
+                                                    if let Some(picked) = keys::pick_key_file_dialog() {
+                                                        import_path_to_vault = Some(
+                                                            picked.to_string_lossy().into_owned(),
+                                                        );
+                                                    } else {
+                                                        import_cancelled = true;
+                                                    }
+                                                } else {
+                                                    import_path_to_vault =
+                                                        Some(form.key_path.trim().to_owned());
+                                                }
+                                            }
+                                        });
+                                    });
                                     ui.end_row();
                                 }
 
@@ -3738,6 +4295,34 @@ impl App {
 
             (save, cancel)
         };
+
+        if open_vault {
+            self.open_key_vault();
+        }
+        if import_cancelled {
+            if let Some(form) = self.editing.as_mut() {
+                form.error = "已取消选择文件".to_owned();
+            }
+        }
+        if let Some(raw_path) = import_path_to_vault {
+            let src = keys::expand_key_path(&raw_path);
+            match keys::import_key_file(&src, None) {
+                Ok(saved) => {
+                    self.key_vault.keys = keys::list_saved_keys();
+                    self.key_vault.loaded = true;
+                    if let Some(form) = self.editing.as_mut() {
+                        form.key_path = saved.path.to_string_lossy().into_owned();
+                        form.error.clear();
+                    }
+                    self.status = format!("私钥已上传并保存到密钥库：{}", saved.name);
+                }
+                Err(err) => {
+                    if let Some(form) = self.editing.as_mut() {
+                        form.error = err;
+                    }
+                }
+            }
+        }
 
         if cancel {
             self.editing = None;
@@ -3853,12 +4438,16 @@ impl App {
             && self.export_form.is_none()
             && self.preview_transcript.is_none()
             && self.pending_host_key.is_none()
+            && !self.key_vault.open
+            && !self.command_palette.open
             && !self.settings_open
             && !self.io_dialog_open
             && self.renaming_tab.is_none();
         let active_theme = theme::by_id(&self.settings.theme_id);
         let default_font_size = self.settings.font_size;
         let line_height = self.settings.line_height;
+        let log_highlight = self.settings.log_highlight;
+        let lang = self.lang();
 
         let mut leaves = Vec::new();
         let mut dividers = Vec::new();
@@ -3901,8 +4490,10 @@ impl App {
         let multi_pane = leaves.len() > 1;
         let mut newly_focused_pane: Option<u64> = None;
         let mut pending_action: Option<(u64, PaneAction)> = None;
+        let mut broadcast_payload: Option<(u64, Vec<u8>)> = None;
 
         if let Some(tab) = self.tabs.get_mut(active) {
+            let broadcast_on = multi_pane && tab.broadcast_input;
             for &(pane_id, pane_rect) in &leaves {
                 let is_active = pane_id == tab.active_pane;
                 let inner_rect = if multi_pane {
@@ -3926,7 +4517,7 @@ impl App {
                             ui.painter().text(
                                 inner_rect.center(),
                                 Align2::CENTER_CENTER,
-                                format!("正在连接 {detail}…"),
+                                format!("{} {detail}…", lang.tr("正在连接", "Connecting to")),
                                 FontId::proportional(14.0),
                                 active_theme.fg,
                             );
@@ -3942,15 +4533,45 @@ impl App {
                                 newly_focused_pane = Some(pane_id);
                             }
                             ui.painter().rect_filled(inner_rect, CornerRadius::ZERO, active_theme.bg);
-                            ui.painter().text(
-                                inner_rect.center(),
-                                Align2::CENTER_CENTER,
-                                format!("连接失败\n{error}"),
-                                FontId::proportional(14.0),
-                                Color32::LIGHT_RED,
+                            let palette = UiPalette::from_theme(active_theme);
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(inner_rect)
+                                    .layout(Layout::centered_and_justified(egui::Direction::TopDown)),
                             );
+                            child.vertical_centered(|ui| {
+                                ui.add_space((inner_rect.height() * 0.35).max(12.0));
+                                ui.label(
+                                    RichText::new(lang.tr("连接失败", "Connection Failed"))
+                                        .size(16.0)
+                                        .strong()
+                                        .color(palette.danger),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(&error)
+                                        .size(13.0)
+                                        .color(palette.text_secondary),
+                                );
+                                ui.add_space(12.0);
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(lang.tr("重新连接", "Reconnect"))
+                                                .size(13.0)
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(palette.accent)
+                                        .corner_radius(CornerRadius::same(6)),
+                                    )
+                                    .clicked()
+                                {
+                                    pending_action = Some((pane_id, PaneAction::Reconnect));
+                                }
+                            });
                         }
                         PaneState::Terminal(view) => {
+                            view.broadcast_buf.clear();
                             let (clicked, action) = view.show(
                                 ui,
                                 ctx,
@@ -3958,10 +4579,16 @@ impl App {
                                 active_theme,
                                 default_font_size,
                                 line_height,
+                                log_highlight,
+                                lang,
                                 &mut self.clipboard,
                                 allow_input,
                                 is_active,
                             );
+                            if broadcast_on && is_active && !view.broadcast_buf.is_empty() {
+                                broadcast_payload =
+                                    Some((pane_id, std::mem::take(&mut view.broadcast_buf)));
+                            }
                             if clicked && !is_active {
                                 newly_focused_pane = Some(pane_id);
                             }
@@ -3974,18 +4601,30 @@ impl App {
 
                 if multi_pane {
                     let palette = UiPalette::from_theme(active_theme);
-                    let border_color = if is_active {
+                    let border_color = if broadcast_on {
+                        palette.warning
+                    } else if is_active {
                         palette.accent
                     } else {
                         palette.border_subtle
                     };
-                    let width = if is_active { 1.5 } else { 1.0 };
+                    let width = if is_active || broadcast_on { 1.5 } else { 1.0 };
                     ui.painter().rect_stroke(
                         pane_rect,
                         CornerRadius::ZERO,
                         Stroke::new(width, border_color),
                         egui::StrokeKind::Inside,
                     );
+                }
+            }
+
+            if let Some((src_pane, bytes)) = broadcast_payload {
+                for pane in &mut tab.panes {
+                    if pane.id != src_pane
+                        && let PaneState::Terminal(view) = &mut pane.state
+                    {
+                        view.session.write(&bytes);
+                    }
                 }
             }
 
@@ -4034,8 +4673,129 @@ impl App {
                 PaneAction::Split(dir) => self.split_pane(ctx, active, pane_id, dir),
                 PaneAction::ClosePane => self.close_pane(active, pane_id),
                 PaneAction::ExportTranscript => self.open_export_transcript(),
+                PaneAction::CopyAiDebug => self.copy_ai_debug_context(ctx, active, pane_id),
+                PaneAction::ToggleAutoRecord => self.toggle_pane_auto_record(active, pane_id),
+                PaneAction::Reconnect => self.reconnect_pane(ctx, active, pane_id),
+                PaneAction::OpenUrl(url) => match highlight::open_url_in_browser(&url) {
+                    Ok(()) => {
+                        self.status = format!("{} {url}", lang.tr("已打开链接:", "Opened URL:"));
+                    }
+                    Err(e) => {
+                        self.status = e;
+                    }
+                },
                 PaneAction::None => {}
             }
+        }
+    }
+
+    fn copy_ai_debug_context(&mut self, ctx: &egui::Context, tab_idx: usize, pane_id: u64) {
+        let lang = self.lang();
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        let Some(pane) = tab.panes.iter().find(|p| p.id == pane_id) else {
+            return;
+        };
+        let PaneState::Terminal(view) = &pane.state else {
+            return;
+        };
+        let Ok(term) = view.session.term.lock() else {
+            return;
+        };
+        let Some(selected) = term.selection_to_string().filter(|s| !s.trim().is_empty()) else {
+            self.status = lang
+                .tr("请先选中一段报错或终端输出", "Select some terminal output first")
+                .to_owned();
+            return;
+        };
+        let recent_lines = transcript::extract_lines(&term);
+        let source = if view.session.ssh_handle().is_some() {
+            "SSH"
+        } else {
+            "本地终端"
+        };
+        let prompt = transcript::build_debug_prompt(&tab.title, source, &selected, &recent_lines);
+        ctx.output_mut(|o| o.commands.push(egui::OutputCommand::CopyText(prompt)));
+        self.status = lang
+            .tr(
+                "已复制 AI 排障上下文，可直接粘贴给 AI Agent",
+                "Copied AI debug context to clipboard",
+            )
+            .to_owned();
+    }
+
+    fn toggle_pane_auto_record(&mut self, tab_idx: usize, pane_id: u64) {
+        let lang = self.lang();
+        let dir = transcript::resolve_transcript_dir(self.settings.transcript_dir.as_deref());
+        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            let title = tab.title.clone();
+            if let Some(pane) = tab.panes.iter_mut().find(|p| p.id == pane_id)
+                && let PaneState::Terminal(view) = &mut pane.state
+            {
+                view.auto_record = !view.auto_record;
+                if view.auto_record {
+                    let _ = view.maybe_flush_auto_record(&dir, &title, true);
+                    self.transcripts_loaded = false;
+                    let name = view
+                        .auto_record_path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("auto_session.md");
+                    self.status = format!(
+                        "{} {name}",
+                        lang.tr("已开启自动持续沉淀：", "Auto-recording to:")
+                    );
+                } else {
+                    self.status = lang
+                        .tr("已关闭当前窗格自动持续沉淀", "Auto-recording paused")
+                        .to_owned();
+                }
+            }
+        }
+    }
+
+    fn toggle_active_broadcast(&mut self) {
+        let lang = self.lang();
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            if tab.panes.len() <= 1 {
+                self.status = lang
+                    .tr(
+                        "请先分屏（至少 2 个窗格）再开启同步输入",
+                        "Split into 2+ panes to use Broadcast Input",
+                    )
+                    .to_owned();
+                return;
+            }
+            tab.broadcast_input = !tab.broadcast_input;
+            self.status = if tab.broadcast_input {
+                lang.tr(
+                    "已开启多窗格同步输入（按键将同步发送到当前标签页所有窗格）",
+                    "Broadcast Input ON (keystrokes sent to all panes)",
+                )
+                .to_owned()
+            } else {
+                lang.tr("已关闭多窗格同步输入", "Broadcast Input OFF").to_owned()
+            };
+        }
+    }
+
+    fn flush_auto_records(&mut self) {
+        let dir = transcript::resolve_transcript_dir(self.settings.transcript_dir.as_deref());
+        let mut any_written = false;
+        for tab in &mut self.tabs {
+            let title = tab.title.clone();
+            for pane in &mut tab.panes {
+                if let PaneState::Terminal(view) = &mut pane.state
+                    && let Ok(true) = view.maybe_flush_auto_record(&dir, &title, false)
+                {
+                    any_written = true;
+                }
+            }
+        }
+        if any_written {
+            self.transcripts_loaded = false;
         }
     }
 
@@ -4321,6 +5081,38 @@ impl App {
                             settings_changed = true;
                         }
                         ui.end_row();
+
+                        // Auto-record default
+                        ui.label(lang.tr("自动持续沉淀", "Auto-Record Sessions"));
+                        if ui
+                            .checkbox(
+                                &mut self.settings.auto_record,
+                                lang.tr(
+                                    "新会话默认实时落盘记录（防断线丢上下文）",
+                                    "Continuously save transcripts for new sessions",
+                                ),
+                            )
+                            .changed()
+                        {
+                            settings_changed = true;
+                        }
+                        ui.end_row();
+
+                        // Log keyword highlight
+                        ui.label(lang.tr("日志关键词高亮", "Log Keyword Highlight"));
+                        if ui
+                            .checkbox(
+                                &mut self.settings.log_highlight,
+                                lang.tr(
+                                    "自动着色 ERROR / WARN / OK 等日志关键字",
+                                    "Colorize ERROR / WARN / OK keywords automatically",
+                                ),
+                            )
+                            .changed()
+                        {
+                            settings_changed = true;
+                        }
+                        ui.end_row();
                     });
 
                 ui.separator();
@@ -4384,8 +5176,15 @@ impl App {
         self.settings_open = open;
     }
     fn show_status_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, palette: &UiPalette) {
+        let lang = self.lang();
         let active_tab = self.tabs.get(self.active);
         let is_ssh_tab = active_tab.is_some_and(|t| t.ssh_handle().is_some());
+        let is_multi_pane = active_tab.is_some_and(|t| t.panes.len() > 1);
+        let broadcast_on = active_tab.is_some_and(|t| t.broadcast_input && t.panes.len() > 1);
+        let active_pane_id = active_tab.map(|t| t.active_pane);
+        let active_auto_rec = active_tab
+            .and_then(|t| t.active_terminal_ref())
+            .is_some_and(|v| v.auto_record);
         let server_stats = active_tab
             .and_then(|t| t.monitor.as_ref())
             .and_then(|m| m.stats.clone());
@@ -4422,6 +5221,9 @@ impl App {
         };
 
         let mut toggle_monitor = false;
+        let mut toggle_rec = false;
+        let mut toggle_broadcast = false;
+        let mut open_palette = false;
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let (dot_rect, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
@@ -4439,6 +5241,56 @@ impl App {
                         .color(palette.text_muted),
                 );
             }
+            if active_pane_id.is_some() {
+                let rec_text = if active_auto_rec { "● REC" } else { "○ REC" };
+                let rec_color = if active_auto_rec {
+                    palette.danger
+                } else {
+                    palette.text_muted
+                };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(rec_text).size(10.5).color(rec_color))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .min_size(vec2(0.0, 18.0)),
+                    )
+                    .on_hover_text(lang.tr(
+                        "点击开关当前窗格自动持续沉淀（实时保存 Markdown 记录）",
+                        "Toggle continuous auto-recording for active pane",
+                    ))
+                    .clicked()
+                {
+                    toggle_rec = true;
+                }
+            }
+            if is_multi_pane {
+                let bc_label = if broadcast_on {
+                    lang.tr("● 同步输入", "● Broadcast")
+                } else {
+                    lang.tr("○ 同步输入", "○ Broadcast")
+                };
+                let bc_color = if broadcast_on {
+                    palette.warning
+                } else {
+                    palette.text_muted
+                };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(bc_label).size(10.5).color(bc_color))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .min_size(vec2(0.0, 18.0)),
+                    )
+                    .on_hover_text(lang.tr(
+                        "多窗格同步输入：按键同时发送到当前标签页所有窗格",
+                        "Broadcast keystrokes to all panes in current tab",
+                    ))
+                    .clicked()
+                {
+                    toggle_broadcast = true;
+                }
+            }
             if !self.status.is_empty() {
                 ui_style::toolbar_divider(ui, palette);
                 ui.label(
@@ -4449,6 +5301,29 @@ impl App {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(if cfg!(target_os = "macos") {
+                                lang.tr("⌘K 命令面板", "⌘K Palette")
+                            } else {
+                                lang.tr("Ctrl+K 命令面板", "Ctrl+K Palette")
+                            })
+                            .size(10.5)
+                            .color(palette.text_muted),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .min_size(vec2(0.0, 18.0)),
+                    )
+                    .on_hover_text(lang.tr(
+                        "打开全局命令面板 (Ctrl+K / Ctrl+Shift+P)",
+                        "Open Command Palette (Ctrl+K / Ctrl+Shift+P)",
+                    ))
+                    .clicked()
+                {
+                    open_palette = true;
+                }
                 if is_ssh_tab {
                     let mon_label = if self.monitor_enabled {
                         "监控 开"
@@ -4545,6 +5420,15 @@ impl App {
             });
         });
 
+        if toggle_rec && let Some(pid) = active_pane_id {
+            self.toggle_pane_auto_record(self.active, pid);
+        }
+        if toggle_broadcast {
+            self.toggle_active_broadcast();
+        }
+        if open_palette {
+            self.open_command_palette();
+        }
         if toggle_monitor {
             self.monitor_enabled = !self.monitor_enabled;
             if !self.monitor_enabled {
@@ -4567,12 +5451,623 @@ impl App {
             }
         }
     }
+
+    fn open_command_palette(&mut self) {
+        self.command_palette.open = true;
+        self.command_palette.query.clear();
+        self.command_palette.selected = 0;
+        self.command_palette.focus_input = true;
+    }
+
+    fn build_palette_items(&self) -> Vec<PaletteItem> {
+        let lang = self.lang();
+        let mut items = Vec::new();
+
+        for (idx, p) in self.profiles.iter().enumerate() {
+            let sub = match &p.kind {
+                SessionKind::Local { .. } => lang.tr("本地会话", "Local Session").to_owned(),
+                SessionKind::Ssh {
+                    host,
+                    port,
+                    username,
+                    ..
+                } => format!("SSH · {username}@{host}:{port}"),
+            };
+            items.push(PaletteItem {
+                title: format!("{} {}", lang.tr("连接会话:", "Connect:"), p.name),
+                subtitle: sub.clone(),
+                keywords: format!("{} {} session ssh connect", p.name, sub).to_lowercase(),
+                action: PaletteAction::OpenProfile(idx),
+            });
+        }
+
+        for (idx, s) in self.snippets.iter().enumerate() {
+            items.push(PaletteItem {
+                title: format!("{} {}", lang.tr("执行片段:", "Run Snippet:"), s.name),
+                subtitle: s.command.clone(),
+                keywords: format!("{} {} snippet run", s.name, s.command).to_lowercase(),
+                action: PaletteAction::RunSnippet(idx),
+            });
+        }
+
+        items.push(PaletteItem {
+            title: lang.tr("新建本地终端", "New Local Terminal").to_owned(),
+            subtitle: "Ctrl+Shift+T".to_owned(),
+            keywords: "new local terminal tab shell".to_owned(),
+            action: PaletteAction::NewLocal,
+        });
+        items.push(PaletteItem {
+            title: lang.tr("向右分屏", "Split Pane Right").to_owned(),
+            subtitle: "Ctrl+Shift+D".to_owned(),
+            keywords: "split horizontal right pane".to_owned(),
+            action: PaletteAction::Split(SplitDir::Horizontal),
+        });
+        items.push(PaletteItem {
+            title: lang.tr("向下分屏", "Split Pane Down").to_owned(),
+            subtitle: "Ctrl+Shift+E".to_owned(),
+            keywords: "split vertical down pane".to_owned(),
+            action: PaletteAction::Split(SplitDir::Vertical),
+        });
+        items.push(PaletteItem {
+            title: lang
+                .tr("开关多窗格同步输入", "Toggle Broadcast Input")
+                .to_owned(),
+            subtitle: lang
+                .tr("向当前标签页所有窗格同步发送按键", "Send input to all panes")
+                .to_owned(),
+            keywords: "broadcast sync input multi pane 同步".to_owned(),
+            action: PaletteAction::ToggleBroadcast,
+        });
+        items.push(PaletteItem {
+            title: lang
+                .tr("开关自动持续沉淀 (REC)", "Toggle Auto-Recording (REC)")
+                .to_owned(),
+            subtitle: lang
+                .tr("实时落盘保存当前窗格 Markdown 记录", "Save transcript continuously")
+                .to_owned(),
+            keywords: "auto record transcript rec ai 沉淀".to_owned(),
+            action: PaletteAction::ToggleAutoRecord,
+        });
+        items.push(PaletteItem {
+            title: lang
+                .tr("开关日志关键词高亮", "Toggle Log Keyword Highlight")
+                .to_owned(),
+            subtitle: "ERROR / WARN / OK".to_owned(),
+            keywords: "log highlight error warn ok color 日志 高亮".to_owned(),
+            action: PaletteAction::ToggleLogHighlight,
+        });
+        items.push(PaletteItem {
+            title: lang
+                .tr("导出会话记录（AI 续接）", "Export Session Transcript")
+                .to_owned(),
+            subtitle: "Ctrl+Shift+S".to_owned(),
+            keywords: "export transcript markdown ai agent 导出 沉淀".to_owned(),
+            action: PaletteAction::ExportTranscript,
+        });
+        items.push(PaletteItem {
+            title: lang.tr("打开 / 关闭 SFTP 面板", "Toggle SFTP Panel").to_owned(),
+            subtitle: lang.tr("仅限 SSH 会话", "SSH sessions only").to_owned(),
+            keywords: "sftp file transfer upload download 文件".to_owned(),
+            action: PaletteAction::ToggleSftp,
+        });
+        items.push(PaletteItem {
+            title: lang
+                .tr("切换界面语言 (中文 / English)", "Switch Language (中文 / English)")
+                .to_owned(),
+            subtitle: lang.display_name().to_owned(),
+            keywords: "language i18n english chinese 语言 中英文".to_owned(),
+            action: PaletteAction::ToggleLanguage,
+        });
+        items.push(PaletteItem {
+            title: lang
+                .tr("管理 SSH 私钥库（上传 / 保存密钥）", "Manage SSH Key Vault")
+                .to_owned(),
+            subtitle: lang.tr("导入 .pem / id_ed25519 或粘贴私钥", "Upload or paste SSH keys").to_owned(),
+            keywords: "ssh key pem vault upload import private 密钥 私钥 上传 保存".to_owned(),
+            action: PaletteAction::OpenKeyVault,
+        });
+        items.push(PaletteItem {
+            title: lang.tr("打开设置", "Open Settings").to_owned(),
+            subtitle: "Ctrl+,".to_owned(),
+            keywords: "settings preferences font theme 设置".to_owned(),
+            action: PaletteAction::OpenSettings,
+        });
+
+        for t in theme::all() {
+            items.push(PaletteItem {
+                title: format!("{} {}", lang.tr("切换主题:", "Theme:"), t.name),
+                subtitle: t.id.to_owned(),
+                keywords: format!("theme color {} {} 主题", t.name, t.id).to_lowercase(),
+                action: PaletteAction::SwitchTheme(t.id),
+            });
+        }
+
+        items
+    }
+
+    fn show_command_palette(&mut self, ctx: &egui::Context) {
+        if !self.command_palette.open {
+            return;
+        }
+        let palette = self.current_palette();
+        let lang = self.lang();
+        let all_items = self.build_palette_items();
+        let query_lower = self.command_palette.query.trim().to_lowercase();
+        let filtered: Vec<&PaletteItem> = all_items
+            .iter()
+            .filter(|item| {
+                if query_lower.is_empty() {
+                    return true;
+                }
+                query_lower.split_whitespace().all(|tok| {
+                    item.title.to_lowercase().contains(tok)
+                        || item.subtitle.to_lowercase().contains(tok)
+                        || item.keywords.contains(tok)
+                })
+            })
+            .collect();
+
+        if !filtered.is_empty() && self.command_palette.selected >= filtered.len() {
+            self.command_palette.selected = filtered.len() - 1;
+        } else if filtered.is_empty() {
+            self.command_palette.selected = 0;
+        }
+
+        let mut close = false;
+        let mut chosen_action: Option<PaletteAction> = None;
+
+        let (key_up, key_down, key_enter, key_esc) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::ArrowDown),
+                i.key_pressed(Key::Enter),
+                i.key_pressed(Key::Escape),
+            )
+        });
+        if key_esc {
+            close = true;
+        } else if key_up && !filtered.is_empty() {
+            self.command_palette.selected = if self.command_palette.selected == 0 {
+                filtered.len() - 1
+            } else {
+                self.command_palette.selected - 1
+            };
+        } else if key_down && !filtered.is_empty() {
+            self.command_palette.selected = (self.command_palette.selected + 1) % filtered.len();
+        } else if key_enter && let Some(item) = filtered.get(self.command_palette.selected) {
+            chosen_action = Some(item.action.clone());
+            close = true;
+        }
+
+        egui::Window::new("command_palette")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_TOP, [0.0, 64.0])
+            .min_width(480.0)
+            .max_width(480.0)
+            .frame(
+                egui::Frame::popup(&ctx.global_style())
+                    .fill(palette.surface_bg)
+                    .stroke(Stroke::new(1.0, palette.accent))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(10)),
+            )
+            .show(ctx, |ui| {
+                let edit = ui.add(
+                    TextEdit::singleline(&mut self.command_palette.query)
+                        .desired_width(ui.available_width())
+                        .hint_text(lang.tr(
+                            "输入关键字搜索会话、片段、主题或命令… (Esc 关闭)",
+                            "Search sessions, snippets, themes, or commands… (Esc to close)",
+                        )),
+                );
+                if self.command_palette.focus_input {
+                    edit.request_focus();
+                    self.command_palette.focus_input = false;
+                }
+                if edit.changed() {
+                    self.command_palette.selected = 0;
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                egui::ScrollArea::vertical()
+                    .max_height(300.0)
+                    .show(ui, |ui| {
+                        if filtered.is_empty() {
+                            ui.label(
+                                RichText::new(lang.tr("没有匹配的命令", "No matching commands"))
+                                    .color(palette.text_muted),
+                            );
+                        } else {
+                            for (idx, item) in filtered.iter().enumerate() {
+                                let is_sel = idx == self.command_palette.selected;
+                                let bg = if is_sel {
+                                    palette.accent_soft
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                let resp = egui::Frame::NONE
+                                    .fill(bg)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(8, 5))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(&item.title)
+                                                    .size(13.0)
+                                                    .color(palette.text_primary),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(&item.subtitle)
+                                                            .size(11.0)
+                                                            .color(palette.text_muted),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    })
+                                    .response
+                                    .interact(Sense::click());
+                                if resp.hovered() {
+                                    self.command_palette.selected = idx;
+                                }
+                                if resp.clicked() {
+                                    chosen_action = Some(item.action.clone());
+                                    close = true;
+                                }
+                            }
+                        }
+                    });
+            });
+
+        if close {
+            self.command_palette.open = false;
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.focus_active();
+            }
+        }
+        if let Some(action) = chosen_action {
+            match action {
+                PaletteAction::OpenProfile(idx) => {
+                    if let Some(p) = self.profiles.get(idx).cloned() {
+                        self.open_profile(ctx, &p);
+                    }
+                }
+                PaletteAction::RunSnippet(idx) => {
+                    if let Some(s) = self.snippets.get(idx).cloned() {
+                        let mut payload = s.command.clone();
+                        if s.auto_enter {
+                            payload.push('\r');
+                        }
+                        if let Some(tab) = self.tabs.get_mut(self.active) {
+                            if tab.broadcast_input && tab.panes.len() > 1 {
+                                for pane in &mut tab.panes {
+                                    if let PaneState::Terminal(view) = &mut pane.state {
+                                        view.session.write(payload.as_bytes());
+                                    }
+                                }
+                            } else if let Some(view) = tab.active_terminal_mut() {
+                                view.session.write(payload.as_bytes());
+                            }
+                            tab.focus_active();
+                        }
+                        self.status = format!("{} {}", lang.tr("已发送片段:", "Sent snippet:"), s.name);
+                    }
+                }
+                PaletteAction::NewLocal => self.open_default_local(ctx),
+                PaletteAction::Split(dir) => self.split_active_pane(ctx, dir),
+                PaletteAction::ToggleBroadcast => self.toggle_active_broadcast(),
+                PaletteAction::ToggleAutoRecord => {
+                    if let Some(pid) = self.tabs.get(self.active).map(|t| t.active_pane) {
+                        self.toggle_pane_auto_record(self.active, pid);
+                    }
+                }
+                PaletteAction::ToggleLogHighlight => {
+                    self.settings.log_highlight = !self.settings.log_highlight;
+                    self.persist_settings();
+                    self.status = if self.settings.log_highlight {
+                        lang.tr("已开启日志关键词高亮", "Log highlight ON").to_owned()
+                    } else {
+                        lang.tr("已关闭日志关键词高亮", "Log highlight OFF").to_owned()
+                    };
+                }
+                PaletteAction::ExportTranscript => self.open_export_transcript(),
+                PaletteAction::ToggleSftp => self.toggle_sftp(ctx),
+                PaletteAction::SwitchTheme(id) => {
+                    self.settings.theme_id = id.to_owned();
+                    self.apply_visuals(ctx);
+                    self.persist_settings();
+                }
+                PaletteAction::ToggleLanguage => {
+                    self.settings.language = match self.lang() {
+                        Lang::Zh => "en".to_owned(),
+                        Lang::En => "zh".to_owned(),
+                    };
+                    self.persist_settings();
+                }
+                PaletteAction::OpenKeyVault => self.open_key_vault(),
+                PaletteAction::OpenSettings => self.open_settings(),
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn open_key_vault(&mut self) {
+        self.key_vault.open = true;
+        self.key_vault.keys = keys::list_saved_keys();
+        self.key_vault.loaded = true;
+        self.key_vault.message.clear();
+        self.key_vault.is_error = false;
+    }
+
+    fn show_key_vault_window(&mut self, ctx: &egui::Context) {
+        if !self.key_vault.open {
+            return;
+        }
+        let lang = self.lang();
+        let palette = self.current_palette();
+        let mut open = self.key_vault.open;
+        let mut close_clicked = false;
+        let mut pick_and_upload = false;
+        let mut save_pasted = false;
+        let mut use_key_path: Option<String> = None;
+        let mut delete_path: Option<std::path::PathBuf> = None;
+        let editing_profile = self.editing.is_some();
+
+        egui::Window::new(lang.tr("SSH 私钥库", "SSH Key Vault"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .min_width(460.0)
+            .max_width(500.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(lang.tr(
+                                    "从电脑上传私钥文件…",
+                                    "Upload Key File…",
+                                ))
+                                .color(Color32::WHITE),
+                            )
+                            .fill(palette.accent)
+                            .corner_radius(CornerRadius::same(6)),
+                        )
+                        .clicked()
+                    {
+                        pick_and_upload = true;
+                    }
+                    ui.label(
+                        RichText::new(lang.tr(
+                            "支持 .pem / id_ed25519 / id_rsa 等 OpenSSH 私钥",
+                            "Supports .pem, id_ed25519, id_rsa, etc.",
+                        ))
+                        .small()
+                        .color(palette.text_muted),
+                    );
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                ui.label(
+                    RichText::new(lang.tr("或直接粘贴私钥内容保存", "Or paste private key content"))
+                        .strong(),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(lang.tr("密钥名称", "Name"));
+                    ui.add(
+                        TextEdit::singleline(&mut self.key_vault.paste_name)
+                            .desired_width(220.0)
+                            .hint_text("如：prod-aws.pem"),
+                    );
+                    if ui.button(lang.tr("保存到密钥库", "Save Key")).clicked() {
+                        save_pasted = true;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.add(
+                    TextEdit::multiline(&mut self.key_vault.paste_content)
+                        .desired_width(ui.available_width())
+                        .desired_rows(4)
+                        .code_editor()
+                        .hint_text("-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----"),
+                );
+
+                if !self.key_vault.message.is_empty() {
+                    ui.add_space(4.0);
+                    ui.colored_label(
+                        if self.key_vault.is_error {
+                            palette.danger
+                        } else {
+                            palette.success
+                        },
+                        &self.key_vault.message,
+                    );
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                ui.label(
+                    RichText::new(format!(
+                        "{} ({})",
+                        lang.tr("已保存与自动发现的私钥", "Saved & Discovered Keys"),
+                        self.key_vault.keys.len()
+                    ))
+                    .strong(),
+                );
+                ui.add_space(4.0);
+
+                egui::ScrollArea::vertical()
+                    .max_height(170.0)
+                    .show(ui, |ui| {
+                        if self.key_vault.keys.is_empty() {
+                            ui.label(
+                                RichText::new(lang.tr(
+                                    "暂无已保存私钥，可点击上方按钮上传或粘贴保存",
+                                    "No saved keys yet. Upload a file or paste key text above.",
+                                ))
+                                .small()
+                                .color(palette.text_muted),
+                            );
+                        } else {
+                            for k in &self.key_vault.keys {
+                                ui.horizontal(|ui| {
+                                    let badge = match k.source {
+                                        KeySource::Managed => "[密钥库]",
+                                        KeySource::SystemSsh => "[~/.ssh]",
+                                    };
+                                    ui.label(
+                                        RichText::new(badge)
+                                            .small()
+                                            .color(if k.source == KeySource::Managed {
+                                                palette.accent
+                                            } else {
+                                                palette.text_muted
+                                            }),
+                                    );
+                                    ui.label(RichText::new(&k.name).size(12.5))
+                                        .on_hover_text(k.path.to_string_lossy());
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if k.source == KeySource::Managed
+                                                && ui
+                                                    .small_button(lang.tr("删除", "Delete"))
+                                                    .clicked()
+                                            {
+                                                delete_path = Some(k.path.clone());
+                                            }
+                                            if editing_profile
+                                                && ui
+                                                    .small_button(lang.tr("选用", "Use"))
+                                                    .clicked()
+                                            {
+                                                use_key_path = Some(
+                                                    k.path.to_string_lossy().into_owned(),
+                                                );
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                        }
+                    });
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}{}",
+                            lang.tr("密钥库目录：", "Vault dir: "),
+                            keys::keys_dir().display()
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button(lang.tr("关闭", "Close")).clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        if pick_and_upload {
+            if let Some(picked) = keys::pick_key_file_dialog() {
+                match keys::import_key_file(&picked, None) {
+                    Ok(saved) => {
+                        self.key_vault.keys = keys::list_saved_keys();
+                        self.key_vault.message = format!("已上传并保存私钥：{}", saved.name);
+                        self.key_vault.is_error = false;
+                        if let Some(form) = self.editing.as_mut() {
+                            form.use_key = true;
+                            form.key_path = saved.path.to_string_lossy().into_owned();
+                            form.error.clear();
+                        }
+                        self.status = format!("私钥已保存到密钥库：{}", saved.name);
+                    }
+                    Err(err) => {
+                        self.key_vault.message = err;
+                        self.key_vault.is_error = true;
+                    }
+                }
+            } else {
+                self.key_vault.message = "已取消选择文件".to_owned();
+                self.key_vault.is_error = false;
+            }
+        }
+        if save_pasted {
+            match keys::save_key_content(
+                &self.key_vault.paste_name,
+                &self.key_vault.paste_content,
+            ) {
+                Ok(saved) => {
+                    self.key_vault.keys = keys::list_saved_keys();
+                    self.key_vault.paste_name.clear();
+                    self.key_vault.paste_content.clear();
+                    self.key_vault.message = format!("已保存私钥：{}", saved.name);
+                    self.key_vault.is_error = false;
+                    if let Some(form) = self.editing.as_mut() {
+                        form.use_key = true;
+                        form.key_path = saved.path.to_string_lossy().into_owned();
+                        form.error.clear();
+                    }
+                    self.status = format!("私钥已保存到密钥库：{}", saved.name);
+                }
+                Err(err) => {
+                    self.key_vault.message = err;
+                    self.key_vault.is_error = true;
+                }
+            }
+        }
+        if let Some(path) = delete_path {
+            match keys::delete_managed_key(&path) {
+                Ok(()) => {
+                    self.key_vault.keys = keys::list_saved_keys();
+                    self.key_vault.message = "已从密钥库删除该私钥".to_owned();
+                    self.key_vault.is_error = false;
+                }
+                Err(err) => {
+                    self.key_vault.message = err;
+                    self.key_vault.is_error = true;
+                }
+            }
+        }
+        if let Some(path_str) = use_key_path {
+            if let Some(form) = self.editing.as_mut() {
+                form.use_key = true;
+                form.key_path = path_str;
+                form.error.clear();
+            }
+            close_clicked = true;
+        }
+        if close_clicked {
+            open = false;
+        }
+        self.key_vault.open = open;
+    }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain_messages(&ctx);
+        self.flush_auto_records();
         let palette = self.current_palette();
 
         // Handle OS drag-and-drop files onto the window for SFTP upload
@@ -4601,6 +6096,7 @@ impl eframe::App for App {
             find_shortcut,
             export_shortcut,
             settings_shortcut,
+            palette_shortcut,
             split_h_shortcut,
             split_v_shortcut,
             close_pane_shortcut,
@@ -4639,6 +6135,8 @@ impl eframe::App for App {
                 (cs || (is_macos && cmd)) && input.key_pressed(Key::F),
                 (cs || (is_macos && cmd)) && input.key_pressed(Key::S),
                 cmd && !input.modifiers.shift && input.key_pressed(Key::Comma),
+                (cmd && !input.modifiers.shift && input.key_pressed(Key::K))
+                    || (cs && input.key_pressed(Key::P)),
                 (cs || (is_macos && cmd && !input.modifiers.shift)) && input.key_pressed(Key::D),
                 cs && input.key_pressed(Key::E),
                 (cs || (is_macos && cmd)) && input.key_pressed(Key::W),
@@ -4652,9 +6150,22 @@ impl eframe::App for App {
             || self.export_form.is_some()
             || self.preview_transcript.is_some()
             || self.pending_host_key.is_some()
+            || self.key_vault.open
+            || self.command_palette.open
             || self.settings_open
             || self.io_dialog_open
             || self.renaming_tab.is_some();
+
+        if palette_shortcut && self.editing.is_none() && self.editing_snippet.is_none() {
+            if self.command_palette.open {
+                self.command_palette.open = false;
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.focus_active();
+                }
+            } else {
+                self.open_command_palette();
+            }
+        }
 
         if new_tab_shortcut {
             self.open_default_local(&ctx);
@@ -4758,6 +6269,8 @@ impl eframe::App for App {
         self.show_transcript_preview_window(&ctx);
         self.show_host_key_prompt(&ctx);
         self.show_import_export_window(&ctx);
+        self.show_key_vault_window(&ctx);
+        self.show_command_palette(&ctx);
         self.show_settings_window(&ctx);
 
         handle_frameless_resize_and_border(&ctx, &palette);

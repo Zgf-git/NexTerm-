@@ -240,6 +240,97 @@ pub fn read_preview(path: &Path, max_chars: usize) -> Result<String, String> {
     Ok(out)
 }
 
+/// Create a deterministic file path for continuous auto-recording of a session.
+pub fn make_auto_transcript_path(dir: &Path, title: &str) -> PathBuf {
+    let (stamp_file, _) = current_timestamp_strings();
+    let slug = sanitize_filename(title);
+    let slug = if slug.is_empty() {
+        "session".to_owned()
+    } else {
+        slug
+    };
+    dir.join(format!("auto_{stamp_file}_{slug}.md"))
+}
+
+/// Continuously flush a session's clean Markdown transcript to `path`.
+pub fn write_auto_transcript(
+    path: &Path,
+    title: &str,
+    source: &str,
+    lines: Vec<String>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建沉淀目录失败: {e}"))?;
+    }
+    let (_, stamp_human) = current_timestamp_strings();
+    let record = TranscriptRecord {
+        title: title.to_owned(),
+        exported_at: format!("{stamp_human} (Auto-Record)"),
+        source: source.to_owned(),
+        line_count: lines.len(),
+        lines,
+    };
+    let content = format_transcript(&record, TranscriptFormat::Markdown)?;
+    fs::write(path, content).map_err(|e| format!("写入自动沉淀记录失败: {e}"))?;
+    Ok(())
+}
+
+/// Build a structured AI troubleshooting prompt from selected error text + recent terminal context.
+pub fn build_debug_prompt(
+    title: &str,
+    source: &str,
+    selected_text: &str,
+    recent_lines: &[String],
+) -> String {
+    let (_, stamp_human) = current_timestamp_strings();
+    let selected = selected_text.trim();
+
+    let sel_fence = if selected.contains("```") {
+        "~~~~"
+    } else {
+        "```"
+    };
+
+    // Keep up to the last 40 lines of context so the prompt stays high-signal.
+    let context_slice = if recent_lines.len() > 40 {
+        &recent_lines[recent_lines.len() - 40..]
+    } else {
+        recent_lines
+    };
+    let ctx_fence = if context_slice.iter().any(|l| l.contains("```")) {
+        "~~~~"
+    } else {
+        "```"
+    };
+
+    let mut out = String::new();
+    out.push_str("请帮我分析以下终端报错/输出，定位根本原因，并给出最小、可直接执行的修复步骤。\n\n");
+    out.push_str(&format!("- **会话**：{title}\n"));
+    out.push_str(&format!("- **来源**：{source}\n"));
+    out.push_str(&format!("- **时间**：{stamp_human}\n\n"));
+    out.push_str("### 选中的关键输出 / 报错\n");
+    out.push_str(sel_fence);
+    out.push_str("text\n");
+    out.push_str(selected);
+    out.push('\n');
+    out.push_str(sel_fence);
+    out.push_str("\n\n");
+
+    if !context_slice.is_empty() {
+        out.push_str("### 最近终端上下文\n");
+        out.push_str(ctx_fence);
+        out.push_str("text\n");
+        for line in context_slice {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str(ctx_fence);
+        out.push('\n');
+    }
+
+    out
+}
+
 fn sanitize_filename(name: &str) -> String {
     let mut out = String::new();
     for ch in name.trim().chars() {
@@ -322,5 +413,36 @@ mod tests {
         let parsed: TranscriptRecord = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.title, "test");
         assert_eq!(parsed.lines, vec!["hello"]);
+    }
+
+    #[test]
+    fn build_debug_prompt_includes_selection_and_caps_context() {
+        let recent: Vec<String> = (1..=60).map(|i| format!("line-{i}")).collect();
+        let prompt = build_debug_prompt("prod-api", "SSH", "error: connection refused", &recent);
+        assert!(prompt.contains("error: connection refused"));
+        assert!(prompt.contains("prod-api"));
+        assert!(prompt.contains("line-60"));
+        assert!(prompt.contains("line-21"));
+        assert!(!prompt.contains("line-20\n"));
+    }
+
+    #[test]
+    fn auto_transcript_writes_markdown_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "nexterm-auto-rec-test-{}",
+            std::process::id()
+        ));
+        let path = make_auto_transcript_path(&dir, "agent: session");
+        assert!(
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("auto_") && n.ends_with(".md"))
+        );
+        write_auto_transcript(&path, "agent: session", "本地终端", vec!["$ ls".to_owned()])
+            .unwrap();
+        let body = fs::read_to_string(&path).unwrap();
+        assert!(body.contains("Auto-Record"));
+        assert!(body.contains("$ ls"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
