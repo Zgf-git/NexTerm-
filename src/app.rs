@@ -4299,10 +4299,8 @@ impl App {
         if open_vault {
             self.open_key_vault();
         }
-        if import_cancelled {
-            if let Some(form) = self.editing.as_mut() {
-                form.error = "已取消选择文件".to_owned();
-            }
+        if import_cancelled && let Some(form) = self.editing.as_mut() {
+            form.error = "已取消选择文件".to_owned();
         }
         if let Some(raw_path) = import_path_to_vault {
             let src = keys::expand_key_path(&raw_path);
