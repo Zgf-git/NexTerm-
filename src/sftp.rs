@@ -403,12 +403,23 @@ impl SftpPanel {
         palette: &UiPalette,
     ) -> Option<String> {
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (icon_rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            ui_style::paint_icon(ui.painter(), icon_rect, Icon::Folder, palette.accent);
             ui.label(
                 RichText::new("SFTP 文件")
                     .size(12.5)
                     .strong()
                     .color(palette.text_primary),
             );
+            if self.is_ready() {
+                ui_style::pill(
+                    ui,
+                    "● 在线",
+                    palette.success,
+                    ui_style::with_alpha(palette.success, 26),
+                );
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 if ui_style::icon_button(ui, palette, Icon::Close, 22.0, false, false, "关闭 SFTP")
@@ -433,7 +444,7 @@ impl SftpPanel {
                             focus: true,
                         });
                     }
-                    if ui_style::icon_button(ui, palette, Icon::Plus, 22.0, false, false, "新建远程文件")
+                    if ui_style::icon_button(ui, palette, Icon::FilePlus, 22.0, false, false, "新建远程文件")
                         .clicked()
                     {
                         self.inline_input = Some(InlineInput::NewFile {
@@ -543,27 +554,49 @@ impl SftpPanel {
         egui::Frame::NONE
             .fill(palette.input_bg)
             .stroke(Stroke::new(1.0, palette.border_subtle))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(egui::Margin::symmetric(7, 4))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(egui::Margin::symmetric(8, 5))
             .show(ui, |ui| {
-                let edit = ui.add(
-                    TextEdit::singleline(&mut self.path_input)
-                        .frame(egui::Frame::NONE)
-                        .font(egui::FontId::monospace(11.5))
-                        .desired_width((panel_w - 16.0).max(80.0)),
-                );
-                let submitted = (edit.has_focus() || edit.lost_focus())
-                    && ui.input(|i| i.key_pressed(Key::Enter));
-                if submitted && !self.busy {
-                    let target = self.path_input.trim().to_owned();
-                    if !target.is_empty() {
-                        self.busy = true;
-                        self.status = "加载中…".to_owned();
-                        spawn_list(Arc::clone(&sftp), tab_id, target, tx.clone(), ctx.clone());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (ic_rect, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
+                    ui_style::paint_icon(ui.painter(), ic_rect, Icon::Folder, palette.accent);
+                    let edit = ui
+                        .add(
+                            TextEdit::singleline(&mut self.path_input)
+                                .frame(egui::Frame::NONE)
+                                .font(egui::FontId::monospace(11.5))
+                                .desired_width((panel_w - 48.0).max(80.0)),
+                        )
+                        .on_hover_text("输入远程路径后按回车跳转");
+                    let submitted = (edit.has_focus() || edit.lost_focus())
+                        && ui.input(|i| i.key_pressed(Key::Enter));
+                    if submitted && !self.busy {
+                        let target = self.path_input.trim().to_owned();
+                        if !target.is_empty() {
+                            self.busy = true;
+                            self.status = "加载中…".to_owned();
+                            spawn_list(Arc::clone(&sftp), tab_id, target, tx.clone(), ctx.clone());
+                        }
                     }
-                }
+                });
             });
-        ui.add_space(4.0);
+        ui.add_space(6.0);
+
+        // Column header row
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(32.0);
+            ui.label(RichText::new("名称").size(10.0).color(palette.text_muted));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(4.0);
+                ui.label(RichText::new("大小").size(10.0).color(palette.text_muted));
+            });
+        });
+        ui.add_space(2.0);
+        let (sep_rect, _) = ui.allocate_exact_size(vec2(panel_w, 1.0), Sense::hover());
+        ui.painter().rect_filled(sep_rect, CornerRadius::ZERO, palette.border_subtle);
+        ui.add_space(2.0);
 
         // Drag-over visual banner
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
@@ -780,11 +813,11 @@ impl SftpPanel {
         let mut edit_request: Option<String> = None;
 
         let bottom_reserve = if self.transfer.is_some() {
-            185.0
+            206.0
         } else if self.last_failed.is_some() || !self.queue.is_empty() {
-            145.0
+            164.0
         } else {
-            112.0
+            128.0
         };
         let list_height = (ui.available_height() - bottom_reserve).max(90.0);
         ScrollArea::vertical()
@@ -794,27 +827,51 @@ impl SftpPanel {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 if self.entries.is_empty() {
-                    ui.add_space(18.0);
+                    ui.add_space(28.0);
                     ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new("目录为空")
-                                .size(12.0)
-                                .color(palette.text_muted),
-                        );
+                        if self.busy {
+                            ui.spinner();
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(&self.status)
+                                    .size(11.5)
+                                    .color(palette.text_secondary),
+                            );
+                        } else {
+                            let (ir, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+                            ui_style::paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(ir.center(), vec2(24.0, 24.0)),
+                                Icon::Folder,
+                                palette.text_muted,
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("目录为空")
+                                    .size(12.0)
+                                    .color(palette.text_secondary),
+                            );
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new("拖入文件即可上传，或点击右上角新建文件")
+                                    .size(10.5)
+                                    .color(palette.text_muted),
+                            );
+                        }
                     });
                     return;
                 }
                 let row_w = (panel_w - 4.0).max(160.0);
                 let any_popup = egui::Popup::is_any_open(ctx);
                 let clip_rect = ui.clip_rect();
+                let dir_path = self.path.as_str();
+                let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
                 for (idx, entry) in self.entries.iter().enumerate() {
                     let is_selected = self.selected == Some(idx);
                     let (row_rect, _) =
-                        ui.allocate_exact_size(vec2(row_w, 28.0), Sense::hover());
+                        ui.allocate_exact_size(vec2(row_w, 30.0), Sense::hover());
                     let hovered = !any_popup
-                        && ctx
-                            .input(|i| i.pointer.hover_pos())
-                            .is_some_and(|p| clip_rect.contains(p) && row_rect.contains(p));
+                        && pointer_pos.is_some_and(|p| clip_rect.contains(p) && row_rect.contains(p));
 
                     let fill = if is_selected {
                         palette.accent_soft
@@ -825,10 +882,18 @@ impl SftpPanel {
                     };
                     if fill != Color32::TRANSPARENT {
                         ui.painter()
-                            .rect_filled(row_rect, CornerRadius::same(5), fill);
+                            .rect_filled(row_rect, CornerRadius::same(6), fill);
+                    }
+                    if is_selected {
+                        let bar = Rect::from_min_max(
+                            Pos2::new(row_rect.min.x, row_rect.min.y + 6.0),
+                            Pos2::new(row_rect.min.x + 2.5, row_rect.max.y - 6.0),
+                        );
+                        ui.painter()
+                            .rect_filled(bar, CornerRadius::same(1), palette.accent);
                     }
 
-                    let actions_w = if entry.is_dir { 48.0 } else { 70.0 };
+                    let actions_w = if entry.is_dir { 50.0 } else { 74.0 };
                     let click_rect = if hovered {
                         Rect::from_min_max(
                             row_rect.min,
@@ -856,11 +921,11 @@ impl SftpPanel {
                         row_action = Some(RowAction::Download(idx));
                     }
 
-                    let remote_full = join_remote(&self.path, &entry.name);
                     row_resp.context_menu(|ui| {
                         if entry.is_dir {
                             if ui.button("打开目录").clicked() {
-                                row_action = Some(RowAction::Navigate(remote_full.clone()));
+                                row_action =
+                                    Some(RowAction::Navigate(join_remote(dir_path, &entry.name)));
                                 ui.close();
                             }
                         } else if ui.button("下载到本地").clicked() {
@@ -872,7 +937,8 @@ impl SftpPanel {
                             ui.close();
                         }
                         if ui.button("复制远程路径").clicked() {
-                            row_action = Some(RowAction::CopyPath(remote_full.clone()));
+                            row_action =
+                                Some(RowAction::CopyPath(join_remote(dir_path, &entry.name)));
                             ui.close();
                         }
                         ui.separator();
@@ -894,23 +960,28 @@ impl SftpPanel {
                         }
                     });
 
-                    // Icon
-                    let icon_rect = Rect::from_center_size(
-                        Pos2::new(row_rect.min.x + 13.0, row_rect.center().y),
-                        vec2(13.0, 13.0),
-                    );
-                    if entry.is_dir {
-                        ui_style::paint_icon(ui.painter(), icon_rect, Icon::Folder, palette.accent);
+                    // Tinted file-type badge: folders use the accent tint, text/code files are
+                    // tinted by category, unknown binaries stay muted.
+                    let (icon_kind, icon_color) = if entry.is_dir {
+                        (Icon::Folder, palette.accent)
                     } else {
-                        ui_style::paint_icon(
-                            ui.painter(),
-                            icon_rect,
-                            Icon::History,
-                            palette.text_muted,
-                        );
-                    }
+                        file_badge(&entry.name, palette)
+                    };
+                    let chip_rect = Rect::from_center_size(
+                        Pos2::new(row_rect.min.x + 17.0, row_rect.center().y),
+                        vec2(22.0, 22.0),
+                    );
+                    let chip_bg = if entry.is_dir {
+                        palette.accent_soft
+                    } else {
+                        ui_style::with_alpha(icon_color, if palette.is_light { 24 } else { 32 })
+                    };
+                    ui.painter()
+                        .rect_filled(chip_rect, CornerRadius::same(6), chip_bg);
+                    let icon_rect = Rect::from_center_size(chip_rect.center(), vec2(13.0, 13.0));
+                    ui_style::paint_icon(ui.painter(), icon_rect, icon_kind, icon_color);
 
-                    // Name + size (when not hovered)
+                    // Name (left, truncated) + size (right, hidden while row actions show)
                     let text_right = if hovered {
                         row_rect.max.x - actions_w - 4.0
                     } else if entry.is_dir {
@@ -919,8 +990,8 @@ impl SftpPanel {
                         row_rect.max.x - 54.0
                     };
                     let text_rect = Rect::from_min_max(
-                        Pos2::new(row_rect.min.x + 26.0, row_rect.min.y),
-                        Pos2::new(text_right.max(row_rect.min.x + 40.0), row_rect.max.y),
+                        Pos2::new(row_rect.min.x + 32.0, row_rect.min.y),
+                        Pos2::new(text_right.max(row_rect.min.x + 44.0), row_rect.max.y),
                     );
                     let mut text_ui = ui.new_child(
                         egui::UiBuilder::new()
@@ -931,7 +1002,8 @@ impl SftpPanel {
                         egui::Label::new(
                             RichText::new(&entry.name)
                                 .size(12.0)
-                                .color(if entry.is_dir {
+                                .strong()
+                                .color(if is_selected || hovered || entry.is_dir {
                                     palette.text_primary
                                 } else {
                                     palette.text_secondary
@@ -982,7 +1054,7 @@ impl SftpPanel {
                             && ui_style::icon_button(
                                 &mut act_ui,
                                 palette,
-                                Icon::Edit,
+                                Icon::FileText,
                                 20.0,
                                 false,
                                 false,
@@ -1094,9 +1166,9 @@ impl SftpPanel {
             _ => {}
         }
 
-        ui.separator();
+        ui.add_space(4.0);
 
-        // Active transfer progress bar + cancel button
+        // Active transfer card
         let mut cancel_transfer = false;
         if let Some(t) = &self.transfer {
             let frac = if t.total > 0 {
@@ -1104,31 +1176,54 @@ impl SftpPanel {
             } else {
                 0.0
             };
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&t.label).size(11.0).color(palette.text_primary));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("取消").clicked() {
-                        cancel_transfer = true;
-                    }
-                    let text = if t.total > 0 {
-                        format!(
-                            "{:.0}% ({}/{})",
-                            frac * 100.0,
-                            human_size(t.done),
-                            human_size(t.total)
-                        )
-                    } else {
-                        human_size(t.done)
-                    };
-                    ui.label(RichText::new(text).size(10.5).color(palette.text_muted));
+            egui::Frame::NONE
+                .fill(palette.surface_bg)
+                .stroke(Stroke::new(1.0, palette.border_subtle))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui_style::pill(
+                            ui,
+                            "传输中",
+                            palette.accent,
+                            palette.accent_soft,
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&t.label)
+                                    .size(11.0)
+                                    .color(palette.text_primary),
+                            )
+                            .truncate(),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui_style::icon_button(ui, palette, Icon::Close, 20.0, false, true, "取消传输")
+                                .clicked()
+                            {
+                                cancel_transfer = true;
+                            }
+                            let text = if t.total > 0 {
+                                format!(
+                                    "{:.0}% · {}/{}",
+                                    frac * 100.0,
+                                    human_size(t.done),
+                                    human_size(t.total)
+                                )
+                            } else {
+                                human_size(t.done)
+                            };
+                            ui.label(RichText::new(text).size(10.5).color(palette.text_secondary));
+                        });
+                    });
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_height(5.0)
+                            .fill(palette.accent),
+                    );
                 });
-            });
-            ui.add(
-                egui::ProgressBar::new(frac)
-                    .desired_height(6.0)
-                    .fill(palette.accent),
-            );
-            ui.add_space(4.0);
         }
         if cancel_transfer {
             if let Some(t) = &self.transfer {
@@ -1142,37 +1237,50 @@ impl SftpPanel {
         if self.last_failed.is_some() || !self.queue.is_empty() {
             let failed_msg = self.last_failed.as_ref().map(|(_, e)| e.clone());
             let queued = self.queue.len();
-            ui.horizontal(|ui| {
-                if let Some(msg) = &failed_msg {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("上次传输失败：{msg}"))
-                                .size(10.5)
-                                .color(palette.danger),
-                        )
-                        .truncate(),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("重试").clicked() {
-                            retry_failed = true;
-                        }
-                        if ui.small_button("丢弃").clicked() {
-                            drop_failed = true;
-                        }
-                    });
-                } else {
-                    ui.label(
-                        RichText::new(format!("等待队列：{queued} 项"))
-                            .size(10.5)
-                            .color(palette.text_secondary),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("清空队列").clicked() {
-                            clear_queue = true;
-                        }
-                    });
-                }
-            });
+            egui::Frame::NONE
+                .fill(palette.surface_bg)
+                .stroke(Stroke::new(1.0, palette.border_subtle))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    if let Some(msg) = &failed_msg {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (ic, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                            ui_style::paint_icon(ui.painter(), ic, Icon::Close, palette.danger);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("传输失败：{msg}"))
+                                        .size(10.5)
+                                        .color(palette.danger),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui_style::ghost_button(ui, palette, "丢弃").clicked() {
+                                    drop_failed = true;
+                                }
+                                if ui_style::ghost_button(ui, palette, "重试").clicked() {
+                                    retry_failed = true;
+                                }
+                            });
+                        });
+                    }
+                    if queued > 0 {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("等待队列 · {queued} 项"))
+                                    .size(10.5)
+                                    .color(palette.text_secondary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui_style::ghost_button(ui, palette, "清空队列").clicked() {
+                                    clear_queue = true;
+                                }
+                            });
+                        });
+                    }
+                });
         }
         if retry_failed && let Some((job, _)) = self.last_failed.take() {
             self.queue.push_front(job);
@@ -1186,66 +1294,81 @@ impl SftpPanel {
             self.status = "已清空等待队列".to_owned();
         }
 
-        // Always-visible Download dir + Upload path controls
-        let input_w = (panel_w - 104.0).max(80.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("下载到").size(11.5).color(palette.text_secondary));
-            ui.add(TextEdit::singleline(&mut self.download_dir).desired_width(input_w));
-            if ui
-                .add(egui::Button::new("下载").small())
-                .on_hover_text("下载当前选中的远程文件（可连续加入队列；也可双击或悬停文件行下载）")
-                .clicked()
-            {
-                match self.selected.and_then(|i| self.entries.get(i)).cloned() {
-                    Some(entry) if !entry.is_dir => {
-                        self.enqueue_download(&entry);
+        // Always-visible Download dir + Upload path controls, grouped in one compact card
+        ui.add_space(4.0);
+        let dl_input_w = (panel_w - 104.0).max(80.0);
+        let up_input_w = (panel_w - 116.0).max(80.0);
+        egui::Frame::NONE
+            .fill(palette.surface_bg)
+            .stroke(Stroke::new(1.0, palette.border_subtle))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new("下载到").size(11.0).color(palette.text_secondary));
+                    ui.add(
+                        TextEdit::singleline(&mut self.download_dir)
+                            .desired_width(dl_input_w)
+                            .font(egui::FontId::proportional(11.5)),
+                    );
+                    if ui_style::icon_button(ui, palette, Icon::Download, 24.0, false, false, "下载当前选中的远程文件（可连续加入队列；也可双击或悬停文件行下载）")
+                        .clicked()
+                    {
+                        match self.selected.and_then(|i| self.entries.get(i)).cloned() {
+                            Some(entry) if !entry.is_dir => {
+                                self.enqueue_download(&entry);
+                            }
+                            Some(_) => {
+                                self.status = "暂不支持直接下载文件夹，请选择单个文件".to_owned();
+                            }
+                            None => {
+                                self.status =
+                                    "请先在列表中点击选择一个远程文件，或直接双击文件下载".to_owned();
+                            }
+                        }
                     }
-                    Some(_) => {
-                        self.status = "暂不支持直接下载文件夹，请选择单个文件".to_owned();
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new("上传到").size(11.0).color(palette.text_secondary));
+                    ui.add(
+                        TextEdit::singleline(&mut self.upload_path)
+                            .desired_width(up_input_w)
+                            .font(egui::FontId::proportional(11.5))
+                            .hint_text("本地路径，多文件用 ; 分隔，或直接拖入窗口"),
+                    );
+                    if ui_style::accent_button(ui, palette, "上传")
+                        .on_hover_text("支持多个文件用分号分隔；将按顺序加入传输队列")
+                        .clicked()
+                    {
+                        let raw = self.upload_path.trim().to_owned();
+                        if raw.is_empty() {
+                            self.status = "请填写本地文件路径，或直接拖拽文件到窗口".to_owned();
+                        } else {
+                            let parts: Vec<String> = raw
+                                .split(';')
+                                .map(|s| s.trim().trim_matches('"').to_owned())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            for part in &parts {
+                                self.start_upload_file(&PathBuf::from(part), tab_id, tx, ctx);
+                            }
+                        }
                     }
-                    None => {
-                        self.status = "请先在列表中点击选择一个远程文件，或直接双击文件下载".to_owned();
-                    }
-                }
-            }
-        });
-
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("上传").size(11.5).color(palette.text_secondary));
-            ui.add(
-                TextEdit::singleline(&mut self.upload_path)
-                    .desired_width(input_w)
-                    .hint_text("本地文件路径；多个文件用 ; 分隔，或直接拖入窗口"),
-            );
-            if ui
-                .add(egui::Button::new("上传").small())
-                .on_hover_text("支持多个文件用分号分隔；将按顺序加入传输队列")
-                .clicked()
-            {
-                let raw = self.upload_path.trim().to_owned();
-                if raw.is_empty() {
-                    self.status = "请填写本地文件路径，或直接拖拽文件到窗口".to_owned();
-                } else {
-                    let parts: Vec<String> = raw
-                        .split(';')
-                        .map(|s| s.trim().trim_matches('"').to_owned())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    for part in &parts {
-                        self.start_upload_file(&PathBuf::from(part), tab_id, tx, ctx);
-                    }
-                }
-            }
-        });
+                });
+            });
 
         if !self.status.is_empty() {
+            ui.add_space(2.0);
             ui.add(
                 egui::Label::new(
                     RichText::new(&self.status)
-                        .size(11.0)
+                        .size(10.5)
                         .color(palette.text_muted),
                 )
-                .wrap(),
+                .truncate(),
             );
         }
 
@@ -1457,6 +1580,34 @@ fn spawn_upload(
         });
         ctx.request_repaint();
     });
+}
+
+/// Pick a tint + icon for a file row so different kinds of files are easy to scan.
+fn file_badge(name: &str, palette: &UiPalette) -> (Icon, Color32) {
+    let lower = name.to_ascii_lowercase();
+    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    let is_code = matches!(
+        ext,
+        "rs" | "go" | "c" | "cpp" | "h" | "hpp" | "java" | "kt" | "swift" | "ts" | "tsx"
+            | "js" | "jsx" | "py" | "rb" | "php" | "lua" | "sh" | "bash" | "zsh" | "fish"
+            | "sql" | "vue" | "svelte" | "dart" | "scala" | "hs" | "ex" | "exs" | "clj"
+            | "proto" | "tf" | "hcl" | "css" | "scss" | "html" | "xml"
+    );
+    let is_config = matches!(
+        ext,
+        "json" | "toml" | "yaml" | "yml" | "ini" | "conf" | "config" | "cfg" | "env"
+            | "properties" | "lock" | "gradle" | "mk" | "mod" | "sum"
+    );
+    let is_doc = matches!(ext, "md" | "txt" | "log" | "csv");
+    if is_code {
+        (Icon::FileText, palette.accent)
+    } else if is_config {
+        (Icon::FileText, palette.warning)
+    } else if is_doc {
+        (Icon::FileText, palette.success)
+    } else {
+        (Icon::FileText, palette.text_muted)
+    }
 }
 
 pub fn is_text_file(name: &str) -> bool {

@@ -9,6 +9,11 @@ pub const MAX_FONT_SIZE: f32 = 36.0;
 pub const DEFAULT_LINE_HEIGHT: f32 = 1.15;
 pub const MIN_LINE_HEIGHT: f32 = 1.0;
 pub const MAX_LINE_HEIGHT: f32 = 1.6;
+/// Scrollback rows kept per terminal pane. Each row is `cols` cells wide, so this is the main
+/// lever on terminal memory use: 10k rows keeps memory modest while still covering long logs.
+pub const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
+pub const MIN_SCROLLBACK_LINES: usize = 1_000;
+pub const MAX_SCROLLBACK_LINES: usize = 50_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -25,6 +30,7 @@ pub struct Settings {
     pub auto_record: bool,
     pub log_highlight: bool,
     pub ssh_auto_reconnect: bool,
+    pub scrollback_lines: usize,
 }
 
 impl Default for Settings {
@@ -42,6 +48,7 @@ impl Default for Settings {
             auto_record: false,
             log_highlight: true,
             ssh_auto_reconnect: true,
+            scrollback_lines: DEFAULT_SCROLLBACK_LINES,
         }
     }
 }
@@ -83,6 +90,9 @@ impl Settings {
         } else {
             self.language = "en".to_owned();
         }
+        self.scrollback_lines = self
+            .scrollback_lines
+            .clamp(MIN_SCROLLBACK_LINES, MAX_SCROLLBACK_LINES);
     }
 }
 
@@ -133,12 +143,14 @@ mod tests {
             auto_record: true,
             log_highlight: true,
             ssh_auto_reconnect: false,
+            scrollback_lines: 999_999,
         };
         s.sanitize();
         assert_eq!(s.font_size, MAX_FONT_SIZE);
         assert_eq!(s.line_height, MIN_LINE_HEIGHT);
         assert_eq!(s.mono_font, None);
         assert_eq!(s.language, "en");
+        assert_eq!(s.scrollback_lines, MAX_SCROLLBACK_LINES);
 
         let json = serde_json::to_string(&s).unwrap();
         let decoded: Settings = serde_json::from_str(&json).unwrap();

@@ -218,6 +218,9 @@ pub enum Icon {
     Upload,
     ArrowUp,
     FolderPlus,
+    FileText,
+    FilePlus,
+    ChevronRight,
 }
 
 /// Draw crisp pixel-aligned vector icons using egui's painter.
@@ -522,6 +525,49 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.line_segment([Pos2::new(pc.x - d, pc.y), Pos2::new(pc.x + d, pc.y)], thin);
             painter.line_segment([Pos2::new(pc.x, pc.y - d), Pos2::new(pc.x, pc.y + d)], thin);
         }
+        Icon::FileText => {
+            // Page with folded corner and two text lines
+            let left = c.x - r * 0.62;
+            let right = c.x + r * 0.62;
+            let top = c.y - r * 0.78;
+            let bottom = c.y + r * 0.78;
+            let fold = r * 0.42;
+            painter.line_segment([Pos2::new(left, top), Pos2::new(right - fold, top)], thin);
+            painter.line_segment([Pos2::new(right - fold, top), Pos2::new(right, top + fold)], thin);
+            painter.line_segment([Pos2::new(right, top + fold), Pos2::new(right, bottom)], thin);
+            painter.line_segment([Pos2::new(right, bottom), Pos2::new(left, bottom)], thin);
+            painter.line_segment([Pos2::new(left, bottom), Pos2::new(left, top)], thin);
+            for dy in [0.10, 0.42] {
+                let y = c.y + r * dy;
+                painter.line_segment(
+                    [Pos2::new(left + r * 0.28, y), Pos2::new(right - r * 0.26, y)],
+                    thin,
+                );
+            }
+        }
+        Icon::FilePlus => {
+            let left = c.x - r * 0.62;
+            let right = c.x + r * 0.62;
+            let top = c.y - r * 0.78;
+            let bottom = c.y + r * 0.78;
+            let fold = r * 0.42;
+            painter.line_segment([Pos2::new(left, top), Pos2::new(right - fold, top)], thin);
+            painter.line_segment([Pos2::new(right - fold, top), Pos2::new(right, top + fold)], thin);
+            painter.line_segment([Pos2::new(right, top + fold), Pos2::new(right, bottom)], thin);
+            painter.line_segment([Pos2::new(right, bottom), Pos2::new(left, bottom)], thin);
+            painter.line_segment([Pos2::new(left, bottom), Pos2::new(left, top)], thin);
+            let pc = Pos2::new(c.x, c.y + r * 0.26);
+            let d = r * 0.28;
+            painter.line_segment([Pos2::new(pc.x - d, pc.y), Pos2::new(pc.x + d, pc.y)], stroke);
+            painter.line_segment([Pos2::new(pc.x, pc.y - d), Pos2::new(pc.x, pc.y + d)], stroke);
+        }
+        Icon::ChevronRight => {
+            let x = c.x - r * 0.12;
+            let y = c.y;
+            let d = r * 0.5;
+            painter.line_segment([Pos2::new(x - d * 0.5, y - d), Pos2::new(x + d * 0.5, y)], stroke);
+            painter.line_segment([Pos2::new(x + d * 0.5, y), Pos2::new(x - d * 0.5, y + d)], stroke);
+        }
     }
 }
 
@@ -618,6 +664,55 @@ pub fn primary_button(ui: &mut egui::Ui, palette: &UiPalette, text: &str) -> egu
 pub fn toolbar_divider(ui: &mut egui::Ui, palette: &UiPalette) {
     let (rect, _) = ui.allocate_exact_size(vec2(1.0, 14.0), Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::ZERO, palette.border);
+}
+
+/// Compact pill-shaped label (non-interactive) for counts, badges and status hints.
+pub fn pill(ui: &mut egui::Ui, text: impl Into<String>, fg: Color32, bg: Color32) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        text.into(),
+        egui::FontId::proportional(10.5),
+        fg,
+    );
+    let size = vec2(galley.size().x + 14.0, galley.size().y + 4.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect_filled(rect, CornerRadius::same(9), bg);
+        ui.painter().galley(
+            Pos2::new(rect.min.x + 7.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+    }
+    response
+}
+
+/// Small accent call-to-action button used inside dense panels (SFTP / editor toolbars).
+pub fn accent_button(ui: &mut egui::Ui, palette: &UiPalette, text: &str) -> egui::Response {
+    let btn = egui::Button::new(
+        egui::RichText::new(text)
+            .size(11.5)
+            .color(palette.accent_text)
+            .strong(),
+    )
+    .fill(palette.accent)
+    .stroke(Stroke::NONE)
+    .corner_radius(CornerRadius::same(6))
+    .min_size(vec2(0.0, 22.0));
+    ui.add(btn)
+}
+
+/// Subtle bordered pill button for secondary actions in dense panels.
+pub fn ghost_button(ui: &mut egui::Ui, palette: &UiPalette, text: &str) -> egui::Response {
+    let btn = egui::Button::new(
+        egui::RichText::new(text)
+            .size(11.5)
+            .color(palette.text_secondary),
+    )
+    .fill(palette.surface_bg)
+    .stroke(Stroke::new(1.0, palette.border))
+    .corner_radius(CornerRadius::same(6))
+    .min_size(vec2(0.0, 22.0));
+    ui.add(btn)
 }
 
 pub fn with_alpha(c: Color32, a: u8) -> Color32 {

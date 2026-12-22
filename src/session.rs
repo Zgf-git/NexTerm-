@@ -21,9 +21,9 @@ use crate::profiles::{self, AuthKind, PortForward};
 
 const SCROLLBACK_LINES: usize = 50_000;
 
-fn term_config() -> Config {
+fn term_config(scrollback_lines: usize) -> Config {
     Config {
-        scrolling_history: SCROLLBACK_LINES,
+        scrolling_history: scrollback_lines.clamp(1_000, SCROLLBACK_LINES),
         ..Config::default()
     }
 }
@@ -243,6 +243,7 @@ impl Session {
         ctx: &egui::Context,
         cols: usize,
         rows: usize,
+        scrollback_lines: usize,
         shell: Option<&str>,
     ) -> Result<Self, BoxError> {
         let pty_system = native_pty_system();
@@ -280,7 +281,7 @@ impl Session {
             writer: writer.clone(),
         };
         let dims = TermDimensions { cols, rows };
-        let term = Term::new(term_config(), &dims, proxy);
+        let term = Term::new(term_config(scrollback_lines), &dims, proxy);
         let term = Arc::new(Mutex::new(term));
 
         let exited = Arc::new(AtomicBool::new(false));
@@ -404,6 +405,7 @@ impl Session {
         ctx: egui::Context,
         cols: usize,
         rows: usize,
+        scrollback_lines: usize,
         host: &str,
         port: u16,
         username: &str,
@@ -556,7 +558,7 @@ impl Session {
             writer: writer.clone(),
         };
         let dims = TermDimensions { cols, rows };
-        let term = Arc::new(Mutex::new(Term::new(term_config(), &dims, proxy)));
+        let term = Arc::new(Mutex::new(Term::new(term_config(scrollback_lines), &dims, proxy)));
 
         // Start local TCP port forwards (-L) if configured.
         let (forward_shutdown, _) = tokio::sync::watch::channel(false);
@@ -793,7 +795,7 @@ mod tests {
     fn spawns_shell_and_exits() {
         let ctx = egui::Context::default();
         let shell = if cfg!(windows) { Some("cmd.exe") } else { None };
-        let session = Session::spawn_local(&ctx, 80, 24, shell).expect("spawn pty session");
+        let session = Session::spawn_local(&ctx, 80, 24, 10_000, shell).expect("spawn pty session");
         std::thread::sleep(std::time::Duration::from_millis(150));
         session.write(b"exit\r\n");
         for _ in 0..100 {

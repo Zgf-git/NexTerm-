@@ -190,6 +190,20 @@ struct TerminalView {
     broadcast_buf: Vec<u8>,
     /// Auto-reconnect countdown shown in the disconnect banner (set by App::tick_auto_reconnect).
     reconnect_note: Option<String>,
+    /// Scratch buffers reused by `paint_terminal` every frame so painting a full screen of
+    /// glyphs does not allocate a fresh `String` per cell.
+    glyph_buf: Vec<RenderGlyph>,
+    glyph_text: String,
+}
+
+/// A single glyph queued for painting; `start..end` indexes into `glyph_text`.
+struct RenderGlyph {
+    pos: Pos2,
+    start: usize,
+    end: usize,
+    color: Color32,
+    width: f32,
+    decor: u8,
 }
 
 impl TerminalView {
@@ -217,6 +231,8 @@ impl TerminalView {
             auto_record_sig: (0, 0),
             broadcast_buf: Vec::new(),
             reconnect_note: None,
+            glyph_buf: Vec::new(),
+            glyph_text: String::new(),
         }
     }
 
@@ -759,7 +775,8 @@ impl TerminalView {
         let content = term.renderable_content();
         let colors = content.colors;
 
-        let mut glyphs: Vec<(Pos2, String, Color32, f32, u8)> = Vec::new();
+        self.glyph_buf.clear();
+        self.glyph_text.clear();
 
         for (index, item) in content.display_iter.enumerate() {
             let row = index / cols;
@@ -828,13 +845,14 @@ impl TerminalView {
                 continue;
             }
 
-            let mut text = String::new();
-            text.push(cell.c);
+            let start = self.glyph_text.len();
+            self.glyph_text.push(cell.c);
             if let Some(zerowidth) = cell.zerowidth() {
                 for ch in zerowidth {
-                    text.push(*ch);
+                    self.glyph_text.push(*ch);
                 }
             }
+            let end = self.glyph_text.len();
 
             let width_cells = if flags.contains(Flags::WIDE_CHAR) {
                 2.0
@@ -843,10 +861,22 @@ impl TerminalView {
             };
             let underline = flags.intersects(Flags::ALL_UNDERLINES) as u8;
             let strikeout = (flags.contains(Flags::STRIKEOUT) as u8) << 1;
-            glyphs.push((cell_pos, text, fg, width_cells * cw, underline | strikeout));
+            self.glyph_buf.push(RenderGlyph {
+                pos: cell_pos,
+                start,
+                end,
+                color: fg,
+                width: width_cells * cw,
+                decor: underline | strikeout,
+            });
         }
 
-        for (pos, text, color, width, decor) in glyphs {
+        for glyph in &self.glyph_buf {
+            let pos = glyph.pos;
+            let color = glyph.color;
+            let width = glyph.width;
+            let decor = glyph.decor;
+            let text = &self.glyph_text[glyph.start..glyph.end];
             painter.text(
                 Pos2::new(pos.x, pos.y + text_y_offset),
                 Align2::LEFT_TOP,
@@ -1894,7 +1924,7 @@ impl App {
 
         match &profile.kind {
             SessionKind::Local { shell } => {
-                let state = match Session::spawn_local(ctx, 80, 24, shell.as_deref()) {
+                let state = match Session::spawn_local(ctx, 80, 24, self.settings.scrollback_lines, shell.as_deref()) {
                     Ok(session) => PaneState::Terminal(Box::new(TerminalView::new(
                         session,
                         pane_id,
@@ -1960,11 +1990,13 @@ impl App {
                 let keepalive_secs = *keepalive_secs;
                 let local_forwards = local_forwards.clone();
                 let jump_hosts = jump_hosts.clone();
+                let scrollback_lines = self.settings.scrollback_lines;
                 crate::session::runtime().spawn(async move {
                     let result = Session::spawn_ssh(
                         ctx2.clone(),
                         80,
                         24,
+                        scrollback_lines,
                         &host,
                         port,
                         &username,
@@ -2013,7 +2045,7 @@ impl App {
 
         match &profile.kind {
             SessionKind::Local { shell } => {
-                let state = match Session::spawn_local(ctx, 80, 24, shell.as_deref()) {
+                let state = match Session::spawn_local(ctx, 80, 24, self.settings.scrollback_lines, shell.as_deref()) {
                     Ok(session) => PaneState::Terminal(Box::new(TerminalView::new(
                         session,
                         pane_id,
@@ -2076,11 +2108,13 @@ impl App {
                 let keepalive_secs = *keepalive_secs;
                 let local_forwards = local_forwards.clone();
                 let jump_hosts = jump_hosts.clone();
+                let scrollback_lines = self.settings.scrollback_lines;
                 crate::session::runtime().spawn(async move {
                     let result = Session::spawn_ssh(
                         ctx2.clone(),
                         80,
                         24,
+                        scrollback_lines,
                         &host,
                         port,
                         &username,
@@ -2116,7 +2150,7 @@ impl App {
                 shell: shell.clone(),
             },
         };
-        let state = match Session::spawn_local(ctx, 80, 24, shell.as_deref()) {
+        let state = match Session::spawn_local(ctx, 80, 24, self.settings.scrollback_lines, shell.as_deref()) {
             Ok(session) => PaneState::Terminal(Box::new(TerminalView::new(
                 session,
                 new_pane_id,
@@ -4909,41 +4943,79 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().item_spacing.y = 4.0;
                     for (idx, open) in self.open_editors.iter().enumerate() {
                         let is_active = idx == self.active_editor;
                         let dirty = open.session.is_dirty();
                         let title = format!(
-                            "{}{}{}",
+                            "{}{}",
                             open.session.file_name(),
                             if dirty { " ●" } else { "" },
-                            "",
                         );
+                        let text_color = if is_active {
+                            palette.accent
+                        } else if dirty {
+                            palette.warning
+                        } else {
+                            palette.text_secondary
+                        };
                         let btn = egui::Button::new(
-                            RichText::new(title).size(12.0).color(if is_active {
-                                Color32::WHITE
-                            } else {
-                                palette.text_secondary
-                            }),
+                            RichText::new(title)
+                                .size(11.5)
+                                .color(text_color)
+                                .strong(),
                         )
-                        .fill(if is_active { palette.accent } else { palette.surface_bg })
-                        .corner_radius(CornerRadius::same(5));
+                        .fill(if is_active {
+                            palette.accent_soft
+                        } else {
+                            palette.surface_bg
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if is_active {
+                                palette.accent
+                            } else {
+                                palette.border_subtle
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(vec2(0.0, 22.0));
                         if ui.add(btn).on_hover_text(&open.session.remote_path).clicked() {
                             tab_to_select = Some(idx);
                         }
-                        if ui.small_button("×").on_hover_text("关闭此文件").clicked() {
+                        let close_btn = egui::Button::new(
+                            RichText::new("×").size(12.0).color(if is_active {
+                                palette.accent
+                            } else {
+                                palette.text_muted
+                            }),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(5))
+                        .min_size(vec2(18.0, 20.0));
+                        if ui.add(close_btn).on_hover_text("关闭此文件").clicked() {
                             tab_to_close = Some(idx);
                         }
+                        ui.add_space(2.0);
                     }
-                    ui.separator();
-                    if ui
-                        .small_button("返回终端（保留文件）")
-                        .on_hover_text("暂时最小化编辑器到状态栏去执行命令，点状态栏按钮即可恢复")
-                        .clicked()
-                    {
-                        minimize_to_terminal = true;
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui_style::ghost_button(ui, &palette, "返回终端")
+                            .on_hover_text("最小化编辑器到状态栏去执行命令（保留打开的文件，点状态栏按钮恢复）")
+                            .clicked()
+                        {
+                            minimize_to_terminal = true;
+                        }
+                    });
                 });
-                ui.separator();
+                ui.add_space(4.0);
+                let (header_line, _) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), 1.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter()
+                    .rect_filled(header_line, CornerRadius::ZERO, palette.border_subtle);
+                ui.add_space(6.0);
 
                 if let Some(open) = self.open_editors.get_mut(self.active_editor) {
                     let idx = self.active_editor;
@@ -5478,6 +5550,7 @@ impl App {
         let mut reset_defaults = false;
 
         let lang = self.lang();
+        let palette = self.current_palette();
         egui::Window::new(lang.tr("设置", "Settings"))
             .open(&mut open)
             .collapsible(false)
@@ -5802,6 +5875,37 @@ impl App {
                             }
                         }
                         ui.end_row();
+
+                        // Scrollback buffer size (memory vs history trade-off)
+                        ui.label(lang.tr("终端回滚缓冲", "Terminal Scrollback"));
+                        ui.vertical(|ui| {
+                            let current = self.settings.scrollback_lines;
+                            egui::ComboBox::from_id_salt("scrollback_lines_combo")
+                                .selected_text(format!("{current} 行"))
+                                .show_ui(ui, |ui| {
+                                    for &lines in &[2_000usize, 5_000, 10_000, 25_000, 50_000] {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.settings.scrollback_lines,
+                                                lines,
+                                                format!("{lines} 行"),
+                                            )
+                                            .changed()
+                                        {
+                                            settings_changed = true;
+                                        }
+                                    }
+                                });
+                            ui.label(
+                                RichText::new(lang.tr(
+                                    "每窗格保留的历史行数；越大越占内存，仅对之后新开的会话生效",
+                                    "History rows kept per pane; larger uses more memory, applies to new sessions",
+                                ))
+                                .size(10.5)
+                                .color(palette.text_muted),
+                            );
+                        });
+                        ui.end_row();
                     });
 
                 ui.separator();
@@ -5877,9 +5981,13 @@ impl App {
         let server_stats = active_tab
             .and_then(|t| t.monitor.as_ref())
             .and_then(|m| m.stats.clone());
-        let server_history = active_tab
-            .and_then(|t| t.monitor.as_ref())
-            .map(|m| m.history.clone());
+        let server_history = if self.monitor_enabled && is_ssh_tab {
+            active_tab
+                .and_then(|t| t.monitor.as_ref())
+                .map(|m| m.history.clone())
+        } else {
+            None
+        };
         let (dot_color, session_info, dims_info) = match active_tab {
             Some(tab) => match tab.active_pane_ref().map(|p| &p.state) {
                 Some(PaneState::Terminal(view)) => {
@@ -5937,19 +6045,20 @@ impl App {
             if !self.open_editors.is_empty() {
                 let dirty_cnt = self.open_editors.iter().filter(|o| o.session.is_dirty()).count();
                 let label = if dirty_cnt > 0 {
-                    format!("📝 编辑器({}未存)", dirty_cnt)
+                    format!("● 编辑器 {} · {} 未存", self.open_editors.len(), dirty_cnt)
                 } else {
-                    format!("📝 编辑器({})", self.open_editors.len())
+                    format!("编辑器 {}", self.open_editors.len())
                 };
                 let col = if dirty_cnt > 0 { palette.warning } else { palette.accent };
                 if ui
                     .add(
-                        egui::Button::new(RichText::new(label).size(10.5).color(col))
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE)
+                        egui::Button::new(RichText::new(label).size(10.5).color(col).strong())
+                            .fill(ui_style::with_alpha(col, if palette.is_light { 22 } else { 30 }))
+                            .stroke(Stroke::new(1.0, ui_style::with_alpha(col, 70)))
+                            .corner_radius(CornerRadius::same(9))
                             .min_size(vec2(0.0, 18.0)),
                     )
-                    .on_hover_text("恢复打开远程文件编辑器窗口")
+                    .on_hover_text("恢复打开远程文件编辑器窗口（远程文件在线编辑）")
                     .clicked()
                 {
                     reopen_editor_flag = true;

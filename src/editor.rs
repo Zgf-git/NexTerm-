@@ -5,14 +5,14 @@ use std::time::Instant;
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Pos2, Rect, RichText,
-    Stroke, TextBuffer, TextFormat, TextStyle, vec2,
+    Sense, Stroke, TextBuffer, TextFormat, TextStyle, vec2,
 };
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Color as SyntectColor, FontStyle, Theme, ThemeSet};
 use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
 
-use crate::ui_style::UiPalette;
+use crate::ui_style::{self, Icon, UiPalette};
 
 /// Initial chunk size for reading remote files (256 KB). Prevents UI freeze on multi-MB logs.
 pub const INITIAL_READ_LIMIT: u64 = 256 * 1024;
@@ -378,6 +378,13 @@ pub fn char_to_byte(text: &str, char_idx: usize) -> Option<usize> {
     text.char_indices().nth(char_idx).map(|(b, _)| b)
 }
 
+/// egui's TextEdit keeps up to 100 full-text undo snapshots. For large remote files that can
+/// cost hundreds of MB, so cap the number of undo points to a fixed per-tab byte budget.
+pub fn undo_point_budget(content_bytes: usize) -> usize {
+    const UNDO_BUDGET_BYTES: usize = 4 * 1024 * 1024;
+    (UNDO_BUDGET_BYTES / content_bytes.max(1)).clamp(4, 100)
+}
+
 /// Indentation to insert after pressing Enter at `cursor_char` in `text`.
 /// Returns `(cursor_char_after_newline, indent)` or None when the cursor is not right
 /// after a freshly inserted newline.
@@ -513,6 +520,8 @@ pub struct EditorSession {
     pub last_cursor_char: usize,
     pub last_draft_save: Instant,
     pub dirty_since: Instant,
+    /// Set after loading content so the next frame caps egui's undo history for this buffer.
+    pub undo_budget_dirty: bool,
 }
 
 impl EditorSession {
@@ -560,6 +569,7 @@ impl EditorSession {
             last_cursor_char: usize::MAX,
             last_draft_save: Instant::now(),
             dirty_since: Instant::now(),
+            undo_budget_dirty: true,
         }
     }
 
@@ -626,6 +636,7 @@ impl EditorSession {
         self.error.clear();
         self.notice.clear();
         self.conflict = None;
+        self.undo_budget_dirty = true;
         if self.search_open && !self.search_query.is_empty() {
             self.update_search();
         }
@@ -645,6 +656,7 @@ impl EditorSession {
         self.truncated = still_truncated;
         self.loading_more = false;
         self.error.clear();
+        self.undo_budget_dirty = true;
         if self.search_open && !self.search_query.is_empty() {
             self.update_search();
         }
@@ -931,6 +943,19 @@ impl EditorSession {
     ) -> EditorAction {
         let mut action = EditorAction::None;
         let text_edit_id = self.text_edit_id();
+        // Cap egui's full-text undo snapshots for large remote files (see undo_point_budget).
+        if self.undo_budget_dirty && !self.loading {
+            self.undo_budget_dirty = false;
+            let mut state = egui::widgets::text_edit::TextEditState::load(ui.ctx(), text_edit_id)
+                .unwrap_or_default();
+            state.set_undoer(egui::util::undoer::Undoer::with_settings(
+                egui::util::undoer::Settings {
+                    max_undos: undo_point_budget(self.content.len()),
+                    ..Default::default()
+                },
+            ));
+            state.store(ui.ctx(), text_edit_id);
+        }
         // While a blocking dialog (unsaved changes / remote conflict) is showing, the editor
         // behind it must not receive keyboard input.
         if self.has_blocking_dialog() {
@@ -992,60 +1017,151 @@ impl EditorSession {
         let mut want_open_search = false;
         let mut want_close_search = false;
 
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("路径: {}", self.remote_path))
-                    .size(11.5)
-                    .color(palette.text_muted),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add_enabled(
-                        !self.loading && !self.saving,
-                        egui::Button::new(RichText::new("保存 Ctrl+S").size(11.5)),
-                    )
-                    .clicked()
-                {
-                    action = EditorAction::Save;
-                }
-                if ui
-                    .add_enabled(
-                        !self.loading && !self.saving,
-                        egui::Button::new(RichText::new("重新加载").size(11.5)),
-                    )
-                    .on_hover_text(if dirty {
-                        "当前有未保存修改，重新加载会覆盖本地改动"
-                    } else {
-                        "重新从服务器读取最新版本"
-                    })
-                    .clicked()
-                {
-                    action = EditorAction::Reload;
-                }
-                if ui.small_button("查找 Ctrl+F").clicked() {
-                    if self.search_open {
-                        want_close_search = true;
-                    } else {
-                        want_open_search = true;
+        // Styled toolbar card: breadcrumb path + language/line-ending badges + actions
+        egui::Frame::NONE
+            .fill(palette.surface_bg)
+            .stroke(Stroke::new(1.0, palette.border_subtle))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (ic_rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                    ui_style::paint_icon(ui.painter(), ic_rect, Icon::FileText, palette.accent);
+                    let (dir_part, file_part) = match self.remote_path.rsplit_once('/') {
+                        Some((dir, name)) => (format!("{dir}/"), name.to_owned()),
+                        None => (String::new(), self.remote_path.clone()),
+                    };
+                    if !dir_part.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&dir_part).size(11.5).color(palette.text_muted),
+                            )
+                            .truncate(),
+                        );
                     }
-                }
-                if ui.small_button("跳转行").clicked() {
-                    if self.goto_open {
-                        self.goto_open = false;
-                        self.goto_focus = false;
-                        self.focus_code_once = true;
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&file_part)
+                                .size(12.5)
+                                .strong()
+                                .color(palette.text_primary),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&self.remote_path);
+                    ui_style::pill(ui, lang_label, palette.accent, palette.accent_soft);
+                    if self.crlf {
+                        ui_style::pill(ui, "CRLF", palette.text_secondary, palette.hover_bg);
                     } else {
-                        self.goto_open = true;
-                        self.goto_focus = true;
+                        ui_style::pill(ui, "LF", palette.text_secondary, palette.hover_bg);
                     }
-                }
-                ui.label(
-                    RichText::new(format!("● {lang_label}"))
-                        .size(11.0)
-                        .color(palette.accent),
-                );
+                    if dirty {
+                        ui_style::pill(
+                            ui,
+                            "● 未保存",
+                            palette.warning,
+                            ui_style::with_alpha(palette.warning, 26),
+                        );
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let save_text = RichText::new(if dirty { "保存 ●" } else { "保存" })
+                            .size(11.5)
+                            .color(if dirty {
+                                palette.accent_text
+                            } else {
+                                palette.text_secondary
+                            })
+                            .strong();
+                        let save_btn = egui::Button::new(save_text)
+                            .fill(if dirty { palette.accent } else { palette.input_bg })
+                            .stroke(if dirty {
+                                Stroke::NONE
+                            } else {
+                                Stroke::new(1.0, palette.border)
+                            })
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(vec2(0.0, 22.0));
+                        if ui
+                            .add_enabled(!self.loading && !self.saving, save_btn)
+                            .on_hover_text("保存到服务器 (Ctrl+S)")
+                            .clicked()
+                        {
+                            action = EditorAction::Save;
+                        }
+                        if ui_style::ghost_button(ui, palette, "重新加载")
+                            .on_hover_text(if dirty {
+                                "当前有未保存修改，重新加载会覆盖本地改动"
+                            } else {
+                                "重新从服务器读取最新版本"
+                            })
+                            .clicked()
+                            && !self.loading
+                            && !self.saving
+                        {
+                            action = EditorAction::Reload;
+                        }
+                        let find_active = self.search_open;
+                        let find_btn = egui::Button::new(
+                            RichText::new("查找").size(11.5).color(if find_active {
+                                palette.accent
+                            } else {
+                                palette.text_secondary
+                            }),
+                        )
+                        .fill(if find_active {
+                            palette.accent_soft
+                        } else {
+                            palette.surface_bg
+                        })
+                        .stroke(Stroke::new(1.0, if find_active {
+                            palette.accent
+                        } else {
+                            palette.border
+                        }))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(vec2(0.0, 22.0));
+                        if ui.add(find_btn).on_hover_text("查找 / 替换 (Ctrl+F / Ctrl+H)").clicked() {
+                            if self.search_open {
+                                want_close_search = true;
+                            } else {
+                                want_open_search = true;
+                            }
+                        }
+                        let goto_btn = egui::Button::new(
+                            RichText::new("跳转行").size(11.5).color(if self.goto_open {
+                                palette.accent
+                            } else {
+                                palette.text_secondary
+                            }),
+                        )
+                        .fill(if self.goto_open {
+                            palette.accent_soft
+                        } else {
+                            palette.surface_bg
+                        })
+                        .stroke(Stroke::new(1.0, if self.goto_open {
+                            palette.accent
+                        } else {
+                            palette.border
+                        }))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(vec2(0.0, 22.0));
+                        if ui.add(goto_btn).on_hover_text("跳转到指定行").clicked() {
+                            if self.goto_open {
+                                self.goto_open = false;
+                                self.goto_focus = false;
+                                self.focus_code_once = true;
+                            } else {
+                                self.goto_open = true;
+                                self.goto_focus = true;
+                            }
+                        }
+                    });
+                });
             });
-        });
         if want_open_search {
             self.open_search();
         }
@@ -1091,10 +1207,10 @@ impl EditorSession {
 
         if self.search_open {
             egui::Frame::NONE
-                .fill(palette.input_bg)
+                .fill(palette.surface_bg)
                 .stroke(Stroke::new(1.0, palette.border))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(egui::Margin::symmetric(8, 4))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("查找:").size(11.5).color(palette.text_secondary));
@@ -1238,10 +1354,10 @@ impl EditorSession {
                 // before the code TextEdit so nothing leaks into the remote file.
                 let mut want_close_after_replace = false;
                 egui::Frame::NONE
-                    .fill(palette.input_bg)
+                    .fill(palette.surface_bg)
                     .stroke(Stroke::new(1.0, palette.border))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
@@ -1322,10 +1438,10 @@ impl EditorSession {
         if self.goto_open {
             let mut close_goto = false;
             egui::Frame::NONE
-                .fill(palette.input_bg)
+                .fill(palette.surface_bg)
                 .stroke(Stroke::new(1.0, palette.border))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(egui::Margin::symmetric(8, 4))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("跳转到行号:").size(11.5));
@@ -1644,43 +1760,81 @@ impl EditorSession {
                     });
             });
 
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "行 {}，列 {}   |   {}   |   {} {}",
-                    self.cursor_line,
-                    self.cursor_col,
-                    format_bytes(self.content.len() as u64),
-                    if self.truncated { "已加载部分" } else { "全文已加载" },
-                    if dirty { " · 未保存" } else { "" }
-                ))
-                .size(11.0)
-                .color(if dirty { palette.warning } else { palette.text_muted }),
-            );
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.saving {
-                    ui.spinner();
-                    ui.label(RichText::new("正在保存…").size(11.0).color(palette.accent));
-                }
-                if self.truncated {
-                    if self.loading_more || self.saving {
-                        ui.spinner();
-                    } else if ui
-                        .small_button("加载剩余内容")
-                        .on_hover_text(format!("继续从 {} 读取后续内容", format_bytes(self.loaded_bytes)))
-                        .clicked()
-                    {
-                        action = EditorAction::LoadMore;
+        ui.add_space(4.0);
+        egui::Frame::NONE
+            .fill(palette.surface_bg)
+            .stroke(Stroke::new(1.0, palette.border_subtle))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(
+                        RichText::new(format!("行 {}，列 {}", self.cursor_line, self.cursor_col))
+                            .size(11.0)
+                            .color(palette.text_secondary),
+                    );
+                    ui_style::toolbar_divider(ui, palette);
+                    ui.label(
+                        RichText::new(format_bytes(self.content.len() as u64))
+                            .size(11.0)
+                            .color(palette.text_muted),
+                    );
+                    ui.label(
+                        RichText::new(language_label_for_path(&self.remote_path))
+                            .size(11.0)
+                            .color(palette.text_muted),
+                    );
+                    ui.label(
+                        RichText::new(if self.truncated {
+                            "已加载部分"
+                        } else {
+                            "全文已加载"
+                        })
+                        .size(11.0)
+                        .color(if self.truncated {
+                            palette.warning
+                        } else {
+                            palette.text_muted
+                        }),
+                    );
+                    if dirty {
+                        ui_style::pill(
+                            ui,
+                            "● 未保存",
+                            palette.warning,
+                            ui_style::with_alpha(palette.warning, 26),
+                        );
                     }
-                }
-                if !self.error.is_empty() {
-                    ui.label(RichText::new(&self.error).size(11.0).color(palette.danger));
-                } else if !self.notice.is_empty() {
-                    ui.label(RichText::new(&self.notice).size(11.0).color(palette.success));
-                }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if self.saving {
+                            ui.spinner();
+                            ui.label(RichText::new("正在保存…").size(11.0).color(palette.accent));
+                        }
+                        if self.truncated {
+                            if self.loading_more || self.saving {
+                                ui.spinner();
+                            } else if ui
+                                .small_button("加载剩余内容")
+                                .on_hover_text(format!(
+                                    "继续从 {} 读取后续内容",
+                                    format_bytes(self.loaded_bytes)
+                                ))
+                                .clicked()
+                            {
+                                action = EditorAction::LoadMore;
+                            }
+                        }
+                        if !self.error.is_empty() {
+                            ui.label(RichText::new(&self.error).size(11.0).color(palette.danger));
+                        } else if !self.notice.is_empty() {
+                            ui.label(RichText::new(&self.notice).size(11.0).color(palette.success));
+                        }
+                    });
+                });
             });
-        });
 
         if let Some((remote_mtime, remote_size)) = self.conflict {
             let local_len = self.content_for_save().len() as u64;
@@ -2281,5 +2435,14 @@ mod tests {
             .and_then(|st| st.cursor.char_range())
             .map(|r| r.primary.index.0);
         assert_eq!(cur, Some(5), "caret should sit between the brackets");
+    }
+
+    #[test]
+    fn undo_point_budget_scales_down_for_large_files() {
+        assert_eq!(undo_point_budget(0), 100);
+        assert_eq!(undo_point_budget(1024), 100);
+        assert_eq!(undo_point_budget(256 * 1024), 16);
+        assert_eq!(undo_point_budget(1024 * 1024), 4);
+        assert_eq!(undo_point_budget(16 * 1024 * 1024), 4);
     }
 }
