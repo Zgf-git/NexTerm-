@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +12,7 @@ use russh::client;
 use russh_sftp::client::SftpSession;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::editor::SaveOutcome;
 use crate::session::{SshHandler, runtime};
 use crate::ui_style::{self, Icon, UiPalette};
 
@@ -42,7 +44,26 @@ pub enum SftpEvent {
     Status {
         message: String,
         refresh: bool,
+        /// True only for messages emitted when a queued upload/download finishes.
+        transfer_done: bool,
     },
+    FileContent {
+        path: String,
+        result: Result<FileChunk, String>,
+        append: bool,
+    },
+    FileSaved {
+        path: String,
+        outcome: SaveOutcome,
+    },
+}
+
+pub struct FileChunk {
+    pub text: String,
+    pub next_offset: u64,
+    pub truncated: bool,
+    pub total_size: u64,
+    pub mtime: Option<u32>,
 }
 
 pub struct SftpMsg {
@@ -54,6 +75,41 @@ pub enum SftpConnection {
     Connecting,
     Ready(Arc<SftpSession>),
     Failed(String),
+}
+
+#[derive(Clone, Debug)]
+enum TransferJob {
+    Upload {
+        local: String,
+        remote: String,
+        size: u64,
+    },
+    Download {
+        remote: String,
+        local: String,
+        size: u64,
+    },
+}
+
+impl TransferJob {
+    fn label(&self) -> String {
+        match self {
+            TransferJob::Upload { local, remote, .. } => format!(
+                "上传 {}",
+                local.rsplit(['/', '\\']).next().unwrap_or(remote)
+            ),
+            TransferJob::Download { remote, .. } => format!(
+                "下载 {}",
+                remote.rsplit('/').next().unwrap_or(remote)
+            ),
+        }
+    }
+
+    fn total(&self) -> u64 {
+        match self {
+            TransferJob::Upload { size, .. } | TransferJob::Download { size, .. } => *size,
+        }
+    }
 }
 
 struct TransferState {
@@ -68,9 +124,23 @@ enum InlineInput {
         name: String,
         focus: bool,
     },
+    NewFile {
+        name: String,
+        focus: bool,
+    },
     Rename {
         old_name: String,
         new_name: String,
+        focus: bool,
+    },
+    Move {
+        old_name: String,
+        target: String,
+        focus: bool,
+    },
+    Chmod {
+        target_name: String,
+        mode: String,
         focus: bool,
     },
 }
@@ -87,8 +157,11 @@ pub struct SftpPanel {
     pub download_dir: String,
     pub upload_path: String,
     transfer: Option<TransferState>,
+    queue: VecDeque<TransferJob>,
+    current_job: Option<TransferJob>,
+    last_failed: Option<(TransferJob, String)>,
     inline_input: Option<InlineInput>,
-    refresh_pending: bool,
+    pub refresh_pending: bool,
 }
 
 impl SftpPanel {
@@ -108,6 +181,9 @@ impl SftpPanel {
             download_dir: download_dir.to_string_lossy().into_owned(),
             upload_path: String::new(),
             transfer: None,
+            queue: VecDeque::new(),
+            current_job: None,
+            last_failed: None,
             inline_input: None,
             refresh_pending: false,
         }
@@ -127,12 +203,16 @@ impl SftpPanel {
                 self.selected = None;
                 self.busy = false;
                 self.transfer = None;
+                self.queue.clear();
+                self.current_job = None;
+                self.last_failed = None;
                 self.status.clear();
             }
             SftpEvent::Connected(Err(error)) => {
                 self.conn = SftpConnection::Failed(error.clone());
                 self.busy = false;
                 self.transfer = None;
+                self.current_job = None;
                 self.status = error;
             }
             SftpEvent::Listed { path, result } => {
@@ -156,36 +236,65 @@ impl SftpPanel {
                     t.total = total;
                 }
             }
-            SftpEvent::Status { message, refresh } => {
+            SftpEvent::Status {
+                message,
+                refresh,
+                transfer_done,
+            } => {
                 self.busy = false;
-                self.transfer = None;
+                if transfer_done && self.transfer.is_some() {
+                    // A transfer just finished: remember failures for one-click retry and then
+                    // let the queue advance on the next UI frame.
+                    self.transfer = None;
+                    if let Some(job) = self.current_job.take()
+                        && !message.starts_with("已")
+                    {
+                        self.last_failed = Some((job, message.clone()));
+                    }
+                }
                 self.status = message;
                 if refresh {
                     self.refresh_pending = true;
                 }
             }
+            SftpEvent::FileContent { .. } | SftpEvent::FileSaved { .. } => {
+                // Handled by App's independent multi-tab remote editor.
+            }
         }
     }
 
-    /// Trigger uploading a local file into the current remote directory (used by drag-and-drop or upload button).
+    pub fn sftp_session(&self) -> Option<Arc<SftpSession>> {
+        match &self.conn {
+            SftpConnection::Ready(s) => Some(Arc::clone(s)),
+            _ => None,
+        }
+    }
+
+    fn enqueue_job(&mut self, job: TransferJob) {
+        let label = job.label();
+        self.last_failed = None;
+        if self.transfer.is_none() && self.queue.is_empty() {
+            self.status = format!("准备传输：{label}");
+        } else {
+            self.status = format!("已加入队列：{label}（等待 {} 项）", self.queue.len() + 1);
+        }
+        self.queue.push_back(job);
+    }
+
+    /// Trigger uploading one or more local files into the current remote directory.
+    /// Files are queued; the queue is pumped from `ready_ui`.
     pub fn start_upload_file(
         &mut self,
         local_path: &Path,
-        tab_id: u64,
-        tx: &Sender<SftpMsg>,
-        ctx: &egui::Context,
+        _tab_id: u64,
+        _tx: &Sender<SftpMsg>,
+        _ctx: &egui::Context,
     ) {
-        if self.busy {
-            self.status = "当前有传输任务正在进行，请稍候".to_owned();
+        let sftp_ready = matches!(self.conn, SftpConnection::Ready(_));
+        if !sftp_ready {
+            self.status = "SFTP 尚未就绪".to_owned();
             return;
         }
-        let sftp = match &self.conn {
-            SftpConnection::Ready(sftp) => Arc::clone(sftp),
-            _ => {
-                self.status = "SFTP 尚未就绪".to_owned();
-                return;
-            }
-        };
         if !local_path.exists() {
             self.status = format!("本地文件不存在：{}", local_path.display());
             return;
@@ -199,34 +308,19 @@ impl SftpPanel {
             return;
         };
         let remote = join_remote(&self.path, name);
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.busy = true;
-        self.status = format!("上传中：{name}");
-        self.transfer = Some(TransferState {
-            label: format!("上传 {name}"),
-            done: 0,
-            total: std::fs::metadata(local_path).map(|m| m.len()).unwrap_or(0),
-            cancel: Arc::clone(&cancel),
-        });
-        spawn_upload(
-            sftp,
-            tab_id,
-            local_path.to_string_lossy().into_owned(),
+        let size = std::fs::metadata(local_path).map(|m| m.len()).unwrap_or(0);
+        self.enqueue_job(TransferJob::Upload {
+            local: local_path.to_string_lossy().into_owned(),
             remote,
-            cancel,
-            tx.clone(),
-            ctx.clone(),
-        );
+            size,
+        });
     }
 
-    fn start_download_entry(
-        &mut self,
-        sftp: Arc<SftpSession>,
-        entry: &RemoteEntry,
-        tab_id: u64,
-        tx: &Sender<SftpMsg>,
-        ctx: &egui::Context,
-    ) {
+    fn enqueue_download(&mut self, entry: &RemoteEntry) {
+        if !matches!(self.conn, SftpConnection::Ready(_)) {
+            self.status = "SFTP 尚未就绪".to_owned();
+            return;
+        }
         let local_dir = self.download_dir.trim().trim_matches('"');
         if local_dir.is_empty() {
             self.status = "请先填写本地下载目录".to_owned();
@@ -238,25 +332,65 @@ impl SftpPanel {
         };
         let local = PathBuf::from(local_dir).join(safe_name);
         let remote = join_remote(&self.path, &entry.name);
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.busy = true;
-        self.status = format!("下载中：{}", entry.name);
-        self.transfer = Some(TransferState {
-            label: format!("下载 {}", entry.name),
-            done: 0,
-            total: entry.size,
-            cancel: Arc::clone(&cancel),
-        });
-        spawn_download(
-            sftp,
-            tab_id,
+        self.enqueue_job(TransferJob::Download {
             remote,
-            local.to_string_lossy().into_owned(),
-            entry.size,
-            cancel,
-            tx.clone(),
-            ctx.clone(),
-        );
+            local: local.to_string_lossy().into_owned(),
+            size: entry.size,
+        });
+    }
+
+    /// Start the next queued transfer if none is currently running.
+    fn pump_queue(
+        &mut self,
+        sftp: &Arc<SftpSession>,
+        tab_id: u64,
+        tx: &Sender<SftpMsg>,
+        ctx: &egui::Context,
+    ) {
+        if self.transfer.is_some() {
+            return;
+        }
+        while let Some(job) = self.queue.pop_front() {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let label = job.label();
+            let total = job.total();
+            if let TransferJob::Upload { local, .. } = &job
+                && !Path::new(local).is_file()
+            {
+                let msg = format!("本地文件不存在：{local}");
+                self.last_failed = Some((job, msg));
+                continue;
+            }
+            self.current_job = Some(job.clone());
+            self.transfer = Some(TransferState {
+                label,
+                done: 0,
+                total,
+                cancel: Arc::clone(&cancel),
+            });
+            match job {
+                TransferJob::Upload { local, remote, .. } => spawn_upload(
+                    Arc::clone(sftp),
+                    tab_id,
+                    local,
+                    remote,
+                    cancel,
+                    tx.clone(),
+                    ctx.clone(),
+                ),
+                TransferJob::Download { remote, local, .. } => spawn_download(
+                    Arc::clone(sftp),
+                    tab_id,
+                    remote,
+                    local,
+                    total,
+                    cancel,
+                    tx.clone(),
+                    ctx.clone(),
+                ),
+            }
+            break;
+        }
     }
 
     pub fn ui(
@@ -267,7 +401,7 @@ impl SftpPanel {
         tx: &Sender<SftpMsg>,
         handle: Option<SshHandle>,
         palette: &UiPalette,
-    ) {
+    ) -> Option<String> {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("SFTP 文件")
@@ -295,6 +429,14 @@ impl SftpPanel {
                     .clicked()
                     {
                         self.inline_input = Some(InlineInput::Mkdir {
+                            name: String::new(),
+                            focus: true,
+                        });
+                    }
+                    if ui_style::icon_button(ui, palette, Icon::Plus, 22.0, false, false, "新建远程文件")
+                        .clicked()
+                    {
+                        self.inline_input = Some(InlineInput::NewFile {
                             name: String::new(),
                             focus: true,
                         });
@@ -333,7 +475,7 @@ impl SftpPanel {
                     ui.spinner();
                     ui.label(RichText::new("正在连接 SFTP…").color(palette.text_secondary));
                 });
-                return;
+                return None;
             }
             SftpConnection::Failed(error) => {
                 let message = error.clone();
@@ -364,11 +506,11 @@ impl SftpPanel {
                         .wrap(),
                     );
                 }
-                return;
+                return None;
             }
         };
 
-        self.ready_ui(ui, ctx, tab_id, tx, sftp, palette);
+        self.ready_ui(ui, ctx, tab_id, tx, sftp, palette)
     }
 
     fn ready_ui(
@@ -379,7 +521,10 @@ impl SftpPanel {
         tx: &Sender<SftpMsg>,
         sftp: Arc<SftpSession>,
         palette: &UiPalette,
-    ) {
+    ) -> Option<String> {
+        if self.transfer.is_none() && !self.queue.is_empty() {
+            self.pump_queue(&sftp, tab_id, tx, ctx);
+        }
         if self.refresh_pending {
             self.refresh_pending = false;
             self.busy = true;
@@ -442,89 +587,105 @@ impl SftpPanel {
             ui.add_space(4.0);
         }
 
-        // Inline mkdir / rename input bar
+        // Inline mkdir / new file / rename / move / chmod input bar
         let mut commit_mkdir: Option<String> = None;
+        let mut commit_new_file: Option<String> = None;
         let mut commit_rename: Option<(String, String)> = None;
-        let mut cancel_inline = false;
-        if let Some(inline) = self.inline_input.as_mut() {
+        let mut commit_move: Option<(String, String)> = None;
+        let mut commit_chmod: Option<(String, String)> = None;
+        if let Some(mut inline) = self.inline_input.take() {
+            let (title, hint, confirm) = match &inline {
+                InlineInput::Mkdir { .. } => ("新建远程文件夹", "文件夹名称", "创建"),
+                InlineInput::NewFile { .. } => ("新建远程文件", "文件名，如 app.conf", "创建"),
+                InlineInput::Rename { .. } => ("重命名（新名称）", "新名称", "确定"),
+                InlineInput::Move { .. } => ("移动到（远程完整路径）", "/path/to/file", "移动"),
+                InlineInput::Chmod { .. } => ("修改权限（八进制，如 644 / 755）", "644", "应用"),
+            };
+            let mut focus = match &inline {
+                InlineInput::Mkdir { focus, .. }
+                | InlineInput::NewFile { focus, .. }
+                | InlineInput::Rename { focus, .. }
+                | InlineInput::Move { focus, .. }
+                | InlineInput::Chmod { focus, .. } => *focus,
+            };
+            let target_line = match &inline {
+                InlineInput::Move {
+                    old_name, target, ..
+                } => Some(format!("当前：{old_name}  →  {target}")),
+                InlineInput::Rename { old_name, .. } => Some(format!("目标：{old_name}")),
+                InlineInput::Chmod { target_name, .. } => Some(format!("目标：{target_name}")),
+                _ => None,
+            };
+            let field: &mut String = match &mut inline {
+                InlineInput::Mkdir { name, .. } | InlineInput::NewFile { name, .. } => name,
+                InlineInput::Rename { new_name, .. } => new_name,
+                InlineInput::Move { target, .. } => target,
+                InlineInput::Chmod { mode, .. } => mode,
+            };
+            let mut commit_tag: Option<u8> = None;
+            let mut cancel_inline = false;
             egui::Frame::NONE
                 .fill(palette.surface_bg)
                 .stroke(Stroke::new(1.0, palette.accent))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
-                    match inline {
-                        InlineInput::Mkdir { name, focus } => {
-                            ui.label(
-                                RichText::new("新建远程文件夹")
-                                    .size(11.0)
-                                    .color(palette.text_secondary),
-                            );
-                            ui.horizontal(|ui| {
-                                let edit = ui.add(
-                                    TextEdit::singleline(name)
-                                        .desired_width((panel_w - 110.0).max(80.0))
-                                        .hint_text("文件夹名称"),
-                                );
-                                if *focus {
-                                    edit.request_focus();
-                                    *focus = false;
-                                }
-                                let focused_or_lost = edit.has_focus() || edit.lost_focus();
-                                let enter =
-                                    focused_or_lost && ui.input(|i| i.key_pressed(Key::Enter));
-                                let esc =
-                                    focused_or_lost && ui.input(|i| i.key_pressed(Key::Escape));
-                                if esc {
-                                    cancel_inline = true;
-                                } else if enter || ui.small_button("创建").clicked() {
-                                    commit_mkdir = Some(name.clone());
-                                }
-                                if ui.small_button("取消").clicked() {
-                                    cancel_inline = true;
-                                }
-                            });
+                    ui.label(
+                        RichText::new(title)
+                            .size(11.0)
+                            .color(palette.text_secondary),
+                    );
+                    ui.horizontal(|ui| {
+                        let edit = ui.add(
+                            TextEdit::singleline(field)
+                                .desired_width((panel_w - 130.0).max(80.0))
+                                .hint_text(hint),
+                        );
+                        if focus {
+                            edit.request_focus();
+                            focus = false;
                         }
-                        InlineInput::Rename {
-                            old_name,
-                            new_name,
-                            focus,
-                        } => {
-                            ui.label(
-                                RichText::new(format!("重命名：{old_name}"))
-                                    .size(11.0)
-                                    .color(palette.text_secondary),
-                            );
-                            ui.horizontal(|ui| {
-                                let edit = ui.add(
-                                    TextEdit::singleline(new_name)
-                                        .desired_width((panel_w - 110.0).max(80.0)),
-                                );
-                                if *focus {
-                                    edit.request_focus();
-                                    *focus = false;
-                                }
-                                let focused_or_lost = edit.has_focus() || edit.lost_focus();
-                                let enter =
-                                    focused_or_lost && ui.input(|i| i.key_pressed(Key::Enter));
-                                let esc =
-                                    focused_or_lost && ui.input(|i| i.key_pressed(Key::Escape));
-                                if esc {
-                                    cancel_inline = true;
-                                } else if enter || ui.small_button("确定").clicked() {
-                                    commit_rename = Some((old_name.clone(), new_name.clone()));
-                                }
-                                if ui.small_button("取消").clicked() {
-                                    cancel_inline = true;
-                                }
-                            });
+                        let focused_or_lost = edit.has_focus() || edit.lost_focus();
+                        let enter = focused_or_lost && ui.input(|i| i.key_pressed(Key::Enter));
+                        let esc = focused_or_lost && ui.input(|i| i.key_pressed(Key::Escape));
+                        if esc {
+                            cancel_inline = true;
+                        } else if enter || ui.small_button(confirm).clicked() {
+                            commit_tag = Some(1);
                         }
+                        if ui.small_button("取消").clicked() {
+                            cancel_inline = true;
+                        }
+                    });
+                    if let Some(line) = &target_line {
+                        ui.label(
+                            RichText::new(line)
+                                .size(10.5)
+                                .color(palette.text_muted),
+                        );
                     }
                 });
+            let mut handled = false;
+            if commit_tag.is_some() {
+                match &inline {
+                    InlineInput::Mkdir { name, .. } => commit_mkdir = Some(name.clone()),
+                    InlineInput::NewFile { name, .. } => commit_new_file = Some(name.clone()),
+                    InlineInput::Rename {
+                        old_name, new_name, ..
+                    } => commit_rename = Some((old_name.clone(), new_name.clone())),
+                    InlineInput::Move {
+                        old_name, target, ..
+                    } => commit_move = Some((old_name.clone(), target.clone())),
+                    InlineInput::Chmod { target_name, mode, .. } => {
+                        commit_chmod = Some((target_name.clone(), mode.clone()))
+                    }
+                }
+                handled = true;
+            }
+            if !cancel_inline && !handled {
+                self.inline_input = Some(inline);
+            }
             ui.add_space(4.0);
-        }
-        if cancel_inline {
-            self.inline_input = None;
         }
         if let Some(name) = commit_mkdir {
             let trimmed = name.trim();
@@ -536,9 +697,25 @@ impl SftpPanel {
             }
             self.inline_input = None;
         }
+        if let Some(name) = commit_new_file {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && !trimmed.contains('/') && !self.busy {
+                let target = join_remote(&self.path, trimmed);
+                self.busy = true;
+                self.status = format!("创建文件：{trimmed}");
+                spawn_create_file(
+                    Arc::clone(&sftp),
+                    tab_id,
+                    target,
+                    tx.clone(),
+                    ctx.clone(),
+                );
+            }
+            self.inline_input = None;
+        }
         if let Some((old_name, new_name)) = commit_rename {
             let trimmed = new_name.trim();
-            if !trimmed.is_empty() && trimmed != old_name && !self.busy {
+            if !trimmed.is_empty() && trimmed != old_name && !trimmed.contains('/') && !self.busy {
                 let old_path = join_remote(&self.path, &old_name);
                 let new_path = join_remote(&self.path, trimmed);
                 self.busy = true;
@@ -554,19 +731,61 @@ impl SftpPanel {
             }
             self.inline_input = None;
         }
+        if let Some((old_name, target)) = commit_move {
+            let target = target.trim();
+            let old_path = join_remote(&self.path, &old_name);
+            if !target.is_empty() && target != old_path && !self.busy {
+                self.busy = true;
+                self.status = format!("移动：{old_name} → {target}");
+                spawn_rename(
+                    Arc::clone(&sftp),
+                    tab_id,
+                    old_path,
+                    target.to_owned(),
+                    tx.clone(),
+                    ctx.clone(),
+                );
+            }
+            self.inline_input = None;
+        }
+        if let Some((target_name, mode_text)) = commit_chmod {
+            let path = join_remote(&self.path, &target_name);
+            match parse_mode(&mode_text) {
+                Some(mode) if !self.busy => {
+                    self.busy = true;
+                    self.status = format!("修改权限：{target_name} → {mode:o}");
+                    spawn_chmod(Arc::clone(&sftp), tab_id, path, mode, tx.clone(), ctx.clone());
+                }
+                Some(_) => {}
+                None => {
+                    self.status = "权限格式无效：请输入 3-4 位八进制，如 644 或 755".to_owned();
+                }
+            }
+            self.inline_input = None;
+        }
 
         // File list with hover-visible download / rename / delete actions + context menu
         enum RowAction {
             Navigate(String),
             Select(usize),
             Download(usize),
+            Edit(usize),
             StartRename(String),
+            Move(usize),
+            Chmod(usize),
             Delete(usize),
             CopyPath(String),
         }
         let mut row_action: Option<RowAction> = None;
+        let mut edit_request: Option<String> = None;
 
-        let bottom_reserve = if self.transfer.is_some() { 155.0 } else { 112.0 };
+        let bottom_reserve = if self.transfer.is_some() {
+            185.0
+        } else if self.last_failed.is_some() || !self.queue.is_empty() {
+            145.0
+        } else {
+            112.0
+        };
         let list_height = (ui.available_height() - bottom_reserve).max(90.0);
         ScrollArea::vertical()
             .id_salt(("sftp_list", tab_id))
@@ -648,6 +867,10 @@ impl SftpPanel {
                             row_action = Some(RowAction::Download(idx));
                             ui.close();
                         }
+                        if !entry.is_dir && is_text_file(&entry.name) && ui.button("在线编辑").clicked() {
+                            row_action = Some(RowAction::Edit(idx));
+                            ui.close();
+                        }
                         if ui.button("复制远程路径").clicked() {
                             row_action = Some(RowAction::CopyPath(remote_full.clone()));
                             ui.close();
@@ -655,6 +878,14 @@ impl SftpPanel {
                         ui.separator();
                         if ui.button("重命名").clicked() {
                             row_action = Some(RowAction::StartRename(entry.name.clone()));
+                            ui.close();
+                        }
+                        if ui.button("移动到…").clicked() {
+                            row_action = Some(RowAction::Move(idx));
+                            ui.close();
+                        }
+                        if ui.button("修改权限…").clicked() {
+                            row_action = Some(RowAction::Chmod(idx));
                             ui.close();
                         }
                         if ui.button("删除").clicked() {
@@ -747,6 +978,21 @@ impl SftpPanel {
                             row_action = Some(RowAction::StartRename(entry.name.clone()));
                         }
                         if !entry.is_dir
+                            && is_text_file(&entry.name)
+                            && ui_style::icon_button(
+                                &mut act_ui,
+                                palette,
+                                Icon::Edit,
+                                20.0,
+                                false,
+                                false,
+                                "在线编辑（双击也可打开）",
+                            )
+                            .clicked()
+                        {
+                            row_action = Some(RowAction::Edit(idx));
+                        }
+                        if !entry.is_dir
                             && ui_style::icon_button(
                                 &mut act_ui,
                                 palette,
@@ -754,7 +1000,7 @@ impl SftpPanel {
                                 20.0,
                                 false,
                                 false,
-                                "下载到本地目录（也可双击下载）",
+                                "下载到本地目录",
                             )
                             .clicked()
                         {
@@ -788,11 +1034,17 @@ impl SftpPanel {
             Some(RowAction::Select(idx)) => {
                 self.selected = Some(idx);
             }
-            Some(RowAction::Download(idx)) if !self.busy => {
+            Some(RowAction::Download(idx)) => {
                 if let Some(entry) = self.entries.get(idx).cloned()
                     && !entry.is_dir {
-                        self.start_download_entry(Arc::clone(&sftp), &entry, tab_id, tx, ctx);
+                        self.enqueue_download(&entry);
                     }
+            }
+            Some(RowAction::Edit(idx)) => {
+                if let Some(entry) = self.entries.get(idx).cloned()
+                    && !entry.is_dir {
+                    edit_request = Some(join_remote(&self.path, &entry.name));
+                }
             }
             Some(RowAction::StartRename(old_name)) => {
                 self.inline_input = Some(InlineInput::Rename {
@@ -800,6 +1052,25 @@ impl SftpPanel {
                     old_name,
                     focus: true,
                 });
+            }
+            Some(RowAction::Move(idx)) => {
+                if let Some(entry) = self.entries.get(idx).cloned() {
+                    let full = join_remote(&self.path, &entry.name);
+                    self.inline_input = Some(InlineInput::Move {
+                        old_name: entry.name,
+                        target: full,
+                        focus: true,
+                    });
+                }
+            }
+            Some(RowAction::Chmod(idx)) => {
+                if let Some(entry) = self.entries.get(idx).cloned() {
+                    self.inline_input = Some(InlineInput::Chmod {
+                        target_name: entry.name,
+                        mode: if entry.is_dir { "755" } else { "644" }.to_owned(),
+                        focus: true,
+                    });
+                }
             }
             Some(RowAction::Delete(idx)) if !self.busy => {
                 if let Some(entry) = self.entries.get(idx).cloned() {
@@ -865,6 +1136,55 @@ impl SftpPanel {
             }
             self.status = "正在取消传输…".to_owned();
         }
+        let mut retry_failed = false;
+        let mut drop_failed = false;
+        let mut clear_queue = false;
+        if self.last_failed.is_some() || !self.queue.is_empty() {
+            let failed_msg = self.last_failed.as_ref().map(|(_, e)| e.clone());
+            let queued = self.queue.len();
+            ui.horizontal(|ui| {
+                if let Some(msg) = &failed_msg {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("上次传输失败：{msg}"))
+                                .size(10.5)
+                                .color(palette.danger),
+                        )
+                        .truncate(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("重试").clicked() {
+                            retry_failed = true;
+                        }
+                        if ui.small_button("丢弃").clicked() {
+                            drop_failed = true;
+                        }
+                    });
+                } else {
+                    ui.label(
+                        RichText::new(format!("等待队列：{queued} 项"))
+                            .size(10.5)
+                            .color(palette.text_secondary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("清空队列").clicked() {
+                            clear_queue = true;
+                        }
+                    });
+                }
+            });
+        }
+        if retry_failed && let Some((job, _)) = self.last_failed.take() {
+            self.queue.push_front(job);
+            self.status = "已重新加入队列".to_owned();
+        }
+        if drop_failed {
+            self.last_failed = None;
+        }
+        if clear_queue {
+            self.queue.clear();
+            self.status = "已清空等待队列".to_owned();
+        }
 
         // Always-visible Download dir + Upload path controls
         let input_w = (panel_w - 104.0).max(80.0);
@@ -872,13 +1192,13 @@ impl SftpPanel {
             ui.label(RichText::new("下载到").size(11.5).color(palette.text_secondary));
             ui.add(TextEdit::singleline(&mut self.download_dir).desired_width(input_w));
             if ui
-                .add_enabled(!self.busy, egui::Button::new("下载").small())
-                .on_hover_text("下载当前选中的远程文件（也可直接双击或悬停文件行下载）")
+                .add(egui::Button::new("下载").small())
+                .on_hover_text("下载当前选中的远程文件（可连续加入队列；也可双击或悬停文件行下载）")
                 .clicked()
             {
                 match self.selected.and_then(|i| self.entries.get(i)).cloned() {
                     Some(entry) if !entry.is_dir => {
-                        self.start_download_entry(Arc::clone(&sftp), &entry, tab_id, tx, ctx);
+                        self.enqueue_download(&entry);
                     }
                     Some(_) => {
                         self.status = "暂不支持直接下载文件夹，请选择单个文件".to_owned();
@@ -895,18 +1215,25 @@ impl SftpPanel {
             ui.add(
                 TextEdit::singleline(&mut self.upload_path)
                     .desired_width(input_w)
-                    .hint_text("本地文件路径，或直接拖入窗口"),
+                    .hint_text("本地文件路径；多个文件用 ; 分隔，或直接拖入窗口"),
             );
             if ui
-                .add_enabled(!self.busy, egui::Button::new("上传").small())
+                .add(egui::Button::new("上传").small())
+                .on_hover_text("支持多个文件用分号分隔；将按顺序加入传输队列")
                 .clicked()
             {
-                let local = self.upload_path.trim().trim_matches('"').to_owned();
-                if local.is_empty() {
+                let raw = self.upload_path.trim().to_owned();
+                if raw.is_empty() {
                     self.status = "请填写本地文件路径，或直接拖拽文件到窗口".to_owned();
                 } else {
-                    let path = PathBuf::from(&local);
-                    self.start_upload_file(&path, tab_id, tx, ctx);
+                    let parts: Vec<String> = raw
+                        .split(';')
+                        .map(|s| s.trim().trim_matches('"').to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    for part in &parts {
+                        self.start_upload_file(&PathBuf::from(part), tab_id, tx, ctx);
+                    }
                 }
             }
         });
@@ -921,6 +1248,8 @@ impl SftpPanel {
                 .wrap(),
             );
         }
+
+        edit_request
     }
 }
 
@@ -1050,6 +1379,7 @@ fn spawn_download(
             event: SftpEvent::Status {
                 message,
                 refresh: false,
+                transfer_done: true,
             },
         });
         ctx.request_repaint();
@@ -1122,6 +1452,271 @@ fn spawn_upload(
             event: SftpEvent::Status {
                 message,
                 refresh: true,
+                transfer_done: true,
+            },
+        });
+        ctx.request_repaint();
+    });
+}
+
+pub fn is_text_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    matches!(
+        ext,
+        "txt" | "md" | "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "json" | "toml" | "yaml"
+            | "yml" | "xml" | "html" | "css" | "scss" | "less" | "sh" | "bash" | "zsh" | "fish"
+            | "conf" | "config" | "cfg" | "ini" | "env" | "gitignore" | "dockerfile" | "log"
+            | "csv" | "sql" | "c" | "cpp" | "h" | "hpp" | "java" | "go" | "rb" | "php" | "lua"
+            | "vim" | "pl" | "pm" | "r" | "swift" | "kt" | "scala" | "hs" | "ex" | "exs"
+            | "erl" | "clj" | "cljs" | "edn" | "dart" | "vue" | "svelte" | "astro" | "proto"
+            | "graphql" | "gql" | "prisma" | "tf" | "hcl" | "nomad" | "rego" | "cue"
+            | "properties" | "gradle" | "lock" | "sum" | "mod" | "mk" | "makefile"
+    ) || matches!(lower.as_str(), "dockerfile" | "makefile" | "cmakelists.txt" | "cargo.toml" | "cargo.lock")
+}
+
+/// Decode the UTF-8 prefix of a chunk read with `max_bytes + 1` bytes.
+///
+/// Returns `(text, truncated)`. A multi-byte character cut by the chunk boundary is held back
+/// for the next chunk; genuinely invalid UTF-8 (binary files) is reported as an error instead
+/// of silently showing an empty editable buffer.
+fn decode_text_chunk(buf: &[u8], max_bytes: usize) -> Result<(String, bool), String> {
+    let cap = buf.len().min(max_bytes);
+    // Only an extra byte beyond `max_bytes` proves the file continues.
+    let more_data = buf.len() > max_bytes;
+    let mut valid_len = cap;
+    if let Err(err) = std::str::from_utf8(&buf[..valid_len]) {
+        let valid_up_to = err.valid_up_to();
+        let incomplete_tail = err.error_len().is_none();
+        if more_data && incomplete_tail && valid_up_to > 0 && valid_len - valid_up_to <= 3 {
+            valid_len = valid_up_to;
+        } else {
+            return Err("文件不是有效的 UTF-8 文本（可能含二进制数据），无法在线编辑".to_owned());
+        }
+    }
+    let text = String::from_utf8(buf[..valid_len].to_vec())
+        .map_err(|_| "文件不是有效的 UTF-8 文本（可能含二进制数据），无法在线编辑".to_owned())?;
+    Ok((text, more_data))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_read_file_chunk(
+    sftp: Arc<SftpSession>,
+    tab_id: u64,
+    remote_path: String,
+    offset: u64,
+    max_bytes: u64,
+    append: bool,
+    tx: Sender<SftpMsg>,
+    ctx: egui::Context,
+) {
+    runtime().spawn(async move {
+        let result: Result<FileChunk, String> = async {
+            use tokio::io::AsyncSeekExt;
+            let mut remote = sftp
+                .open(remote_path.clone())
+                .await
+                .map_err(|e| format!("打开远程文件失败: {e}"))?;
+            let meta = remote.metadata().await.ok();
+            let total_size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let mtime = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(system_time_to_unix);
+            if offset > 0 {
+                remote
+                    .seek(std::io::SeekFrom::Start(offset))
+                    .await
+                    .map_err(|e| format!("定位文件偏移失败: {e}"))?;
+            }
+            let read_limit = max_bytes.saturating_add(1);
+            let mut buf = Vec::with_capacity(max_bytes.min(1024 * 1024) as usize);
+            let mut limited = remote.take(read_limit);
+            limited
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|e| format!("读取远程文件失败: {e}"))?;
+            drop(limited);
+
+            let (text, truncated) = decode_text_chunk(&buf, max_bytes as usize)?;
+            let consumed = text.len() as u64;
+            Ok(FileChunk {
+                text,
+                next_offset: offset + consumed,
+                truncated,
+                total_size,
+                mtime,
+            })
+        }
+        .await;
+        let _ = tx.send(SftpMsg {
+            tab_id,
+            event: SftpEvent::FileContent {
+                path: remote_path,
+                result,
+                append,
+            },
+        });
+        ctx.request_repaint();
+    });
+}
+
+/// Write the editor buffer back to the remote file with optimistic concurrency checking:
+/// if the remote file's size/mtime differs from what the editor loaded (and `force` is false),
+/// report `SaveOutcome::Conflict` instead of silently overwriting someone else's changes.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_write_remote_file(
+    sftp: Arc<SftpSession>,
+    tab_id: u64,
+    remote_path: String,
+    content: String,
+    expected_mtime: Option<u32>,
+    expected_size: u64,
+    force: bool,
+    tx: Sender<SftpMsg>,
+    ctx: egui::Context,
+) {
+    runtime().spawn(async move {
+        let outcome: SaveOutcome = async {
+            let current_meta = sftp.metadata(remote_path.clone()).await.ok();
+            let cur_mtime = current_meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(system_time_to_unix);
+            let cur_size = current_meta.as_ref().map(|m| m.len());
+            if !force {
+                let mtime_changed = match (expected_mtime, cur_mtime) {
+                    (Some(exp), Some(cur)) => exp != cur,
+                    _ => false,
+                };
+                let size_changed = cur_size.is_some_and(|cs| cs != expected_size);
+                // Only treat as conflict when the server actually reports the metadata we rely on.
+                let metadata_available = cur_size.is_some() || cur_mtime.is_some();
+                if metadata_available && (mtime_changed || size_changed) {
+                    return SaveOutcome::Conflict {
+                        mtime: cur_mtime,
+                        size: cur_size.unwrap_or(expected_size),
+                    };
+                }
+            }
+            let written_len = content.len() as u64;
+            let mut remote = match sftp.create(remote_path.clone()).await {
+                Ok(file) => file,
+                Err(e) => return SaveOutcome::Failed(format!("创建远程文件失败: {e}")),
+            };
+            if let Err(e) = remote.write_all(content.as_bytes()).await {
+                return SaveOutcome::Failed(format!("写入远程文件失败: {e}"));
+            }
+            if let Err(e) = remote.shutdown().await {
+                return SaveOutcome::Failed(format!("关闭远程文件失败: {e}"));
+            }
+            let new_meta = sftp.metadata(remote_path.clone()).await.ok();
+            let new_mtime = new_meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(system_time_to_unix)
+                // Keep the previous baseline if the server doesn't expose mtime.
+                .or(expected_mtime);
+            let new_size = new_meta
+                .as_ref()
+                .map(|m| m.len())
+                .unwrap_or(written_len)
+                .max(written_len);
+            SaveOutcome::Saved {
+                mtime: new_mtime,
+                size: new_size,
+            }
+        }
+        .await;
+        let _ = tx.send(SftpMsg {
+            tab_id,
+            event: SftpEvent::FileSaved {
+                path: remote_path,
+                outcome,
+            },
+        });
+        ctx.request_repaint();
+    });
+}
+
+fn system_time_to_unix(t: std::time::SystemTime) -> Option<u32> {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
+}
+
+/// Parse an octal permission string like `644`, `0755` (up to 4 digits).
+pub fn parse_mode(text: &str) -> Option<u32> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 4 || !trimmed.chars().all(|c| ('0'..='7').contains(&c)) {
+        return None;
+    }
+    u32::from_str_radix(trimmed, 8).ok().filter(|m| *m <= 0o7777)
+}
+
+fn spawn_create_file(
+    sftp: Arc<SftpSession>,
+    tab_id: u64,
+    remote_path: String,
+    tx: Sender<SftpMsg>,
+    ctx: egui::Context,
+) {
+    runtime().spawn(async move {
+        let message = match async {
+            // Refuse to silently truncate an existing file: `create` would overwrite it.
+            if sftp.metadata(remote_path.clone()).await.is_ok() {
+                return Err(format!("文件已存在，未覆盖：{remote_path}"));
+            }
+            let mut remote = sftp
+                .create(remote_path.clone())
+                .await
+                .map_err(|e| format!("创建文件失败: {e}"))?;
+            remote
+                .shutdown()
+                .await
+                .map_err(|e| format!("关闭文件失败: {e}"))?;
+            Ok(())
+        }
+        .await
+        {
+            Ok(()) => format!("已创建文件 {remote_path}"),
+            Err(e) => e,
+        };
+        let _ = tx.send(SftpMsg {
+            tab_id,
+            event: SftpEvent::Status {
+                message,
+                refresh: true,
+                transfer_done: false,
+            },
+        });
+        ctx.request_repaint();
+    });
+}
+
+fn spawn_chmod(
+    sftp: Arc<SftpSession>,
+    tab_id: u64,
+    remote_path: String,
+    mode: u32,
+    tx: Sender<SftpMsg>,
+    ctx: egui::Context,
+) {
+    runtime().spawn(async move {
+        let attrs = russh_sftp::protocol::FileAttributes {
+            permissions: Some(mode),
+            ..Default::default()
+        };
+        let message = match sftp.set_metadata(remote_path.clone(), attrs).await {
+            Ok(()) => format!("已修改权限：{remote_path} → {mode:o}"),
+            Err(e) => format!("修改权限失败: {e}"),
+        };
+        let _ = tx.send(SftpMsg {
+            tab_id,
+            event: SftpEvent::Status {
+                message,
+                refresh: true,
+                transfer_done: false,
             },
         });
         ctx.request_repaint();
@@ -1145,6 +1740,7 @@ fn spawn_mkdir(
             event: SftpEvent::Status {
                 message,
                 refresh: true,
+                transfer_done: false,
             },
         });
         ctx.request_repaint();
@@ -1169,6 +1765,7 @@ fn spawn_rename(
             event: SftpEvent::Status {
                 message,
                 refresh: true,
+                transfer_done: false,
             },
         });
         ctx.request_repaint();
@@ -1198,6 +1795,7 @@ fn spawn_delete(
             event: SftpEvent::Status {
                 message,
                 refresh: true,
+                transfer_done: false,
             },
         });
         ctx.request_repaint();
@@ -1295,11 +1893,52 @@ mod tests {
     }
 
     #[test]
+    fn decode_text_chunk_handles_utf8_boundaries_and_binary() {
+        // Complete ASCII file.
+        assert_eq!(decode_text_chunk(b"hello", 10).unwrap(), ("hello".to_owned(), false));
+        // Chunk boundary lands inside the 3rd CJK character: hold back the 2 incomplete bytes.
+        let cjk = "你好世界".as_bytes();
+        let mut buf = cjk[..8].to_vec(); // 6 bytes ("你好") + 2 bytes of "世"
+        assert_eq!(buf.len(), 8);
+        let (text, truncated) = decode_text_chunk(&buf, 7).unwrap();
+        assert_eq!(text, "你好");
+        assert!(truncated);
+        // Retry from the held-back offset returns the rest without truncation.
+        buf = cjk[6..].to_vec();
+        let (text, truncated) = decode_text_chunk(&buf, 7).unwrap();
+        assert_eq!(text, "世界");
+        assert!(!truncated);
+        // Exact multiple of max_bytes is not truncated.
+        let (text, truncated) = decode_text_chunk(&cjk[..6], 6).unwrap();
+        assert_eq!(text, "你好");
+        assert!(!truncated);
+        // Binary/invalid UTF-8 must error, never decode as an empty file.
+        assert!(decode_text_chunk(&[0xff, 0xfe, 0x00], 10).is_err());
+        // Invalid byte even when the file continues past the chunk.
+        assert!(decode_text_chunk(&[b'a', 0xff, b'b', 0x00], 3).is_err());
+        // Truncated sequence at actual EOF is invalid.
+        assert!(decode_text_chunk(&[b'a', 0xE4, 0xB8], 10).is_err());
+    }
+
+    #[test]
     fn safe_local_filename_blocks_path_traversal() {
         assert_eq!(safe_local_filename("report.txt"), Some("report.txt"));
         assert_eq!(safe_local_filename(".."), None);
         assert_eq!(safe_local_filename("../evil.bat"), None);
         assert_eq!(safe_local_filename("..\\evil.bat"), None);
         assert_eq!(safe_local_filename("/etc/passwd"), None);
+    }
+
+    #[test]
+    fn parse_mode_accepts_valid_octal_and_rejects_junk() {
+        assert_eq!(parse_mode("644"), Some(0o644));
+        assert_eq!(parse_mode(" 755 "), Some(0o755));
+        assert_eq!(parse_mode("4755"), Some(0o4755));
+        assert_eq!(parse_mode("0"), Some(0));
+        assert_eq!(parse_mode(""), None);
+        assert_eq!(parse_mode("888"), None);
+        assert_eq!(parse_mode("rwxr-xr-x"), None);
+        assert_eq!(parse_mode("10000"), None);
+        assert_eq!(parse_mode("-644"), None);
     }
 }

@@ -3,6 +3,7 @@
 *.zip
 .DS_Store
 Thumbs.db
+.workbuddy/
 
 # SSH private keys and credentials — never commit these
 *.pem

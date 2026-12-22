@@ -17,7 +17,7 @@ use russh::keys::{
 };
 use russh::{ChannelMsg, Disconnect};
 
-use crate::profiles::{AuthKind, PortForward};
+use crate::profiles::{self, AuthKind, PortForward};
 
 const SCROLLBACK_LINES: usize = 50_000;
 
@@ -232,6 +232,9 @@ pub struct Session {
     pub writer: Arc<Mutex<Box<dyn Write + Send>>>,
     backend: Backend,
     pub exited: Arc<AtomicBool>,
+    /// True when the remote shell exited normally (e.g. user typed `exit`), as opposed to a
+    /// dropped connection. Used to decide whether auto-reconnect should kick in.
+    pub exited_cleanly: Arc<AtomicBool>,
     pub forward_notes: Vec<String>,
 }
 
@@ -324,24 +327,22 @@ impl Session {
             writer,
             backend: Backend::Local { master, killer },
             exited,
+            exited_cleanly: Arc::new(AtomicBool::new(false)),
             forward_notes: Vec::new(),
         })
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn spawn_ssh(
-        ctx: egui::Context,
-        cols: usize,
-        rows: usize,
+    async fn connect_one(
+        config: Arc<client::Config>,
         host: &str,
         port: u16,
         username: &str,
         auth: AuthKind,
         secret: Option<String>,
-        keepalive_secs: u64,
-        local_forwards: Vec<PortForward>,
         host_key_tx: StdSender<HostKeyPrompt>,
-    ) -> Result<Self, String> {
+        ctx: &egui::Context,
+    ) -> Result<client::Handle<SshHandler>, String> {
         let error_slot = Arc::new(Mutex::new(None));
         let handler = SshHandler {
             host: host.to_owned(),
@@ -350,17 +351,11 @@ impl Session {
             host_key_tx,
             ctx: ctx.clone(),
         };
-        let mut config = client::Config::default();
-        if keepalive_secs > 0 {
-            config.keepalive_interval = Some(Duration::from_secs(keepalive_secs));
-            config.keepalive_max = 3;
-        }
-        let config = Arc::new(config);
         let mut handle = client::connect(config, (host, port), handler)
             .await
             .map_err(|err| match error_slot.lock().ok().and_then(|slot| slot.clone()) {
                 Some(msg) => msg,
-                None => format!("SSH 连接失败: {err}"),
+                None => format!("SSH 连接 {host}:{port} 失败: {err}"),
             })?;
 
         match auth {
@@ -369,9 +364,9 @@ impl Session {
                 let result = handle
                     .authenticate_password(username, password)
                     .await
-                    .map_err(|e| format!("密码认证失败: {e}"))?;
+                    .map_err(|e| format!("密码认证失败 {username}@{host}:{port}: {e}"))?;
                 if !result.success() {
-                    return Err("密码认证失败".to_owned());
+                    return Err(format!("密码认证失败 {username}@{host}:{port}"));
                 }
             }
             AuthKind::Key { path } => {
@@ -395,14 +390,142 @@ impl Session {
                         PrivateKeyWithHashAlg::new(Arc::new(key), hash),
                     )
                     .await
-                    .map_err(|e| format!("公钥认证失败: {e}"))?;
+                    .map_err(|e| format!("公钥认证失败 {username}@{host}:{port}: {e}"))?;
                 if !result.success() {
-                    return Err("公钥认证失败".to_owned());
+                    return Err(format!("公钥认证失败 {username}@{host}:{port}"));
                 }
             }
         }
+        Ok(handle)
+    }
 
-        let handle = Arc::new(handle);
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_ssh(
+        ctx: egui::Context,
+        cols: usize,
+        rows: usize,
+        host: &str,
+        port: u16,
+        username: &str,
+        auth: AuthKind,
+        secret: Option<String>,
+        keepalive_secs: u64,
+        local_forwards: Vec<PortForward>,
+        jump_hosts: Vec<crate::profiles::JumpHost>,
+        host_key_tx: StdSender<HostKeyPrompt>,
+    ) -> Result<Self, String> {
+        let mut config = client::Config::default();
+        if keepalive_secs > 0 {
+            config.keepalive_interval = Some(Duration::from_secs(keepalive_secs));
+            config.keepalive_max = 3;
+        }
+        let config = Arc::new(config);
+
+        // Connect through each jump host in order (ProxyJump chain).
+        let mut current_handle: Option<Arc<client::Handle<SshHandler>>> = None;
+        for (idx, jump) in jump_hosts.iter().enumerate() {
+            let hop_name = format!("跳板{} {}", idx + 1, jump.host);
+            // Jump hosts without an explicit `user@` reuse the target login user.
+            let jump_user = if jump.username.trim().is_empty() {
+                username
+            } else {
+                jump.username.as_str()
+            };
+            let jump_secret = profiles::load_secret(&profiles::jump_secret_key(&jump.host, jump_user));
+            let handle = Self::connect_one(
+                Arc::clone(&config),
+                &jump.host,
+                jump.port,
+                jump_user,
+                jump.auth.clone(),
+                jump_secret,
+                host_key_tx.clone(),
+                &ctx,
+            )
+            .await
+            .map_err(|e| format!("{hop_name}: {e}"))?;
+            current_handle = Some(Arc::new(handle));
+        }
+
+        // Now connect to the final target through the last jump host (if any).
+        let final_handle = if let Some(jump_handle) = &current_handle {
+            // Open a direct-tcpip channel through the jump host to reach the target.
+            let channel = jump_handle
+                .channel_open_direct_tcpip(host, port as u32, "127.0.0.1", 0)
+                .await
+                .map_err(|e| format!("通过跳板机打开隧道失败: {e}"))?;
+            let stream = channel.into_stream();
+            let error_slot = Arc::new(Mutex::new(None));
+            let handler = SshHandler {
+                host: host.to_owned(),
+                port,
+                error: Arc::clone(&error_slot),
+                host_key_tx: host_key_tx.clone(),
+                ctx: ctx.clone(),
+            };
+            let mut handle = client::connect_stream(config, stream, handler)
+                .await
+                .map_err(|err| match error_slot.lock().ok().and_then(|slot| slot.clone()) {
+                    Some(msg) => msg,
+                    None => format!("通过跳板机 SSH 连接 {host}:{port} 失败: {err}"),
+                })?;
+
+            match auth.clone() {
+                AuthKind::Password => {
+                    let password = secret.clone().unwrap_or_default();
+                    let result = handle
+                        .authenticate_password(username, password)
+                        .await
+                        .map_err(|e| format!("目标机密码认证失败 {username}@{host}:{port}: {e}"))?;
+                    if !result.success() {
+                        return Err(format!("目标机密码认证失败 {username}@{host}:{port}"));
+                    }
+                }
+                AuthKind::Key { path } => {
+                    let resolved_path = crate::keys::expand_key_path(&path);
+                    if !resolved_path.is_file() {
+                        return Err(format!(
+                            "找不到私钥文件: {}（请重新上传或选择私钥）",
+                            resolved_path.display()
+                        ));
+                    }
+                    let key = load_secret_key(&resolved_path, secret.as_deref())
+                        .map_err(|e| format!("读取私钥失败 ({}): {e}", resolved_path.display()))?;
+                    let hash = handle
+                        .best_supported_rsa_hash()
+                        .await
+                        .map_err(|e| format!("协商 RSA 签名算法失败: {e}"))?
+                        .flatten();
+                    let result = handle
+                        .authenticate_publickey(
+                            username,
+                            PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+                        )
+                        .await
+                        .map_err(|e| format!("目标机公钥认证失败 {username}@{host}:{port}: {e}"))?;
+                    if !result.success() {
+                        return Err(format!("目标机公钥认证失败 {username}@{host}:{port}"));
+                    }
+                }
+            }
+            Arc::new(handle)
+        } else {
+            // Direct connection, no jump hosts.
+            let handle = Self::connect_one(
+                config,
+                host,
+                port,
+                username,
+                auth,
+                secret,
+                host_key_tx,
+                &ctx,
+            )
+            .await?;
+            Arc::new(handle)
+        };
+
+        let handle = final_handle;
         let mut channel = handle
             .channel_open_session()
             .await
@@ -496,6 +619,8 @@ impl Session {
         }
 
         let exited = Arc::new(AtomicBool::new(false));
+        let exited_cleanly = Arc::new(AtomicBool::new(false));
+        let clean_exit_flag = Arc::clone(&exited_cleanly);
         let task_term = Arc::clone(&term);
         let task_ctx = ctx.clone();
         let task_exited = Arc::clone(&exited);
@@ -529,7 +654,11 @@ impl Session {
                                 }
                                 task_ctx.request_repaint();
                             }
-                            Some(ChannelMsg::ExitStatus { .. }) => {}
+                            Some(ChannelMsg::ExitStatus { .. }) => {
+                                // The remote shell reported an exit status: treat as an intentional
+                                // exit so auto-reconnect does not immediately resurrect the session.
+                                clean_exit_flag.store(true, Ordering::SeqCst);
+                            }
                             Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
                             _ => {}
                         }
@@ -549,6 +678,7 @@ impl Session {
                 forward_shutdown,
             },
             exited,
+            exited_cleanly,
             forward_notes,
         })
     }

@@ -1,6 +1,6 @@
 [package]
 name = "nexterm"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 description = "A fast, modern, pure-Rust cross-platform terminal emulator with SSH, SFTP, live server monitoring, and AI Agent session transcript resume."
 license = "GPL-3.0-or-later"
@@ -15,6 +15,7 @@ fontdb = "0.24.0"
 keyring = "4.2.0"
 portable-pty = "0.9.0"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+syntect = { version = "5.2", default-features = false, features = ["default-fancy"] }
 russh = "0.66.2"
 russh-sftp = "4.0.0"
 serde = { version = "1.0.230", features = ["derive"] }

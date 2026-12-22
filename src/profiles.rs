@@ -19,6 +19,15 @@ pub struct PortForward {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JumpHost {
+    pub host: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    pub username: String,
+    pub auth: AuthKind,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionKind {
     Local {
@@ -35,6 +44,8 @@ pub enum SessionKind {
         keepalive_secs: u64,
         #[serde(default)]
         local_forwards: Vec<PortForward>,
+        #[serde(default)]
+        jump_hosts: Vec<JumpHost>,
     },
 }
 
@@ -59,6 +70,74 @@ pub fn format_port_forwards(forwards: &[PortForward]) -> String {
         .map(|f| format!("{}:{}:{}", f.local_port, f.remote_host, f.remote_port))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Keyring account name used to store a jump host's password.
+pub fn jump_secret_key(host: &str, username: &str) -> String {
+    format!("jump_{}_{}", host.trim(), username.trim())
+}
+
+pub fn format_jump_hosts(jumps: &[JumpHost]) -> String {
+    jumps
+        .iter()
+        .map(|j| {
+            if j.port == 22 {
+                format!("{}@{}", j.username, j.host)
+            } else {
+                format!("{}@{}:{}", j.username, j.host, j.port)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Parse a comma-separated jump-host chain like `user@host1,user@host2:2222`.
+pub fn parse_jump_hosts(text: &str) -> Result<Vec<JumpHost>, String> {
+    let mut out = Vec::new();
+    let trimmed_all = text.trim();
+    if trimmed_all.is_empty() {
+        return Ok(out);
+    }
+    for (idx, raw) in trimmed_all.split(',').enumerate() {
+        let item = raw.trim();
+        if item.is_empty() {
+            continue;
+        }
+        // Format: [user@]host[:port]  (user optional; defaults to same as target login user at connect time)
+        let (user_part, host_port) = match item.rsplit_once('@') {
+            Some((u, hp)) => (Some(u.trim()), hp.trim()),
+            None => (None, item),
+        };
+        if host_port.is_empty() {
+            return Err(format!("跳板机第 {} 项格式错误（应为 [user@]host[:port]）", idx + 1));
+        }
+        let (host, port) = match host_port.rsplit_once(':') {
+            Some((h, p)) => {
+                let port: u16 = p
+                    .trim()
+                    .parse()
+                    .ok()
+                    .filter(|v: &u16| *v > 0)
+                    .ok_or_else(|| format!("跳板机第 {} 项端口无效", idx + 1))?;
+                (h.trim().to_owned(), port)
+            }
+            None => (host_port.to_owned(), 22),
+        };
+        if host.is_empty() {
+            return Err(format!("跳板机第 {} 项主机不能为空", idx + 1));
+        }
+        let username = user_part
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_default();
+        out.push(JumpHost {
+            host,
+            port,
+            username,
+            auth: AuthKind::Password,
+        });
+    }
+    Ok(out)
 }
 
 pub fn parse_port_forwards(text: &str) -> Result<Vec<PortForward>, String> {
@@ -362,6 +441,7 @@ pub fn parse_ssh_config_str(text: &str) -> Vec<Profile> {
                     auth,
                     keepalive_secs: default_keepalive(),
                     local_forwards: entry.forwards.clone(),
+                    jump_hosts: Vec::new(),
                 },
             });
         }
@@ -435,6 +515,7 @@ mod tests {
                         remote_host: "127.0.0.1".to_owned(),
                         remote_port: 3306,
                     }],
+                    jump_hosts: Vec::new(),
                 },
             },
         ];

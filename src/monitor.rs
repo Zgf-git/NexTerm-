@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -8,6 +9,12 @@ use crate::session::runtime;
 use crate::sftp::SshHandle;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// Keep ~5 minutes of samples (3s interval) for sparklines.
+pub const MONITOR_HISTORY_LEN: usize = 100;
+/// Thresholds for status-bar load warnings (percent).
+pub const WARN_CPU_PCT: f32 = 90.0;
+pub const WARN_MEM_PCT: f32 = 90.0;
+pub const WARN_DISK_PCT: u8 = 90;
 
 const PROBE_CMD: &str = r#"sh -c 'echo "---CPU---"; head -n 1 /proc/stat 2>/dev/null; echo "---MEM---"; awk "/^(MemTotal|MemAvailable):/{print \$1,\$2}" /proc/meminfo 2>/dev/null; echo "---LOAD---"; cat /proc/loadavg 2>/dev/null; echo "---DISK---"; df -kP / 2>/dev/null | tail -n 1; echo "---NET---"; awk "NR>2 && \$1!~/^lo:/{rx+=\$2;tx+=\$10} END{print rx+0,tx+0}" /proc/net/dev 2>/dev/null'"#;
 
@@ -39,6 +46,63 @@ impl ServerStats {
     }
 }
 
+/// Rolling history for status-bar sparklines (CPU%, memory%, net rx/tx bytes/s).
+#[derive(Clone, Default)]
+pub struct MonitorHistory {
+    pub cpu: VecDeque<f32>,
+    pub mem: VecDeque<f32>,
+    pub rx: VecDeque<f32>,
+    pub tx: VecDeque<f32>,
+}
+
+impl MonitorHistory {
+    pub fn push(&mut self, stats: &ServerStats) {
+        fn push_capped(q: &mut VecDeque<f32>, v: f32) {
+            q.push_back(v);
+            while q.len() > MONITOR_HISTORY_LEN {
+                q.pop_front();
+            }
+        }
+        if let Some(cpu) = stats.cpu_pct {
+            push_capped(&mut self.cpu, cpu);
+        }
+        if let Some(mem) = stats.mem_pct() {
+            push_capped(&mut self.mem, mem);
+        }
+        if let Some(rx) = stats.net_rx_bps {
+            push_capped(&mut self.rx, rx as f32);
+        }
+        if let Some(tx) = stats.net_tx_bps {
+            push_capped(&mut self.tx, tx as f32);
+        }
+    }
+
+    /// Returns a short warning label when CPU / memory / disk cross the warning thresholds.
+    pub fn warning(stats: &ServerStats) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(cpu) = stats.cpu_pct
+            && cpu >= WARN_CPU_PCT
+        {
+            parts.push(format!("CPU {cpu:.0}%"));
+        }
+        if let Some(mem) = stats.mem_pct()
+            && mem >= WARN_MEM_PCT
+        {
+            parts.push(format!("MEM {mem:.0}%"));
+        }
+        if let Some(disk) = stats.disk_pct
+            && disk >= WARN_DISK_PCT
+        {
+            parts.push(format!("DISK {disk}%"));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!("{} 高负载", parts.join(" / ")))
+        }
+    }
+}
+
 pub struct MonitorMsg {
     pub tab_id: u64,
     pub stats: ServerStats,
@@ -46,6 +110,7 @@ pub struct MonitorMsg {
 
 pub struct TabMonitor {
     pub stats: Option<ServerStats>,
+    pub history: MonitorHistory,
     stop_tx: tokio::sync::watch::Sender<bool>,
 }
 
@@ -95,6 +160,7 @@ impl TabMonitor {
 
         Self {
             stats: None,
+            history: MonitorHistory::default(),
             stop_tx,
         }
     }
@@ -296,5 +362,41 @@ MemAvailable: 4194304
         assert!((s2.cpu_pct.unwrap() - 30.0).abs() < 0.2);
         // rx delta = 204800 / 2 = 102400 B/s = 100K/s
         assert_eq!(format_rate(s2.net_rx_bps.unwrap()), "100K/s");
+    }
+
+    #[test]
+    fn history_is_capped_and_warning_detects_high_load() {
+        let mut h = MonitorHistory::default();
+        let mut s = ServerStats {
+            cpu_pct: Some(30.0),
+            mem_used_kb: 50,
+            mem_total_kb: 100,
+            disk_pct: Some(40),
+            ..Default::default()
+        };
+        assert_eq!(MonitorHistory::warning(&s), None);
+        for i in 0..(MONITOR_HISTORY_LEN + 25) {
+            s.cpu_pct = Some((i % 100) as f32);
+            h.push(&s);
+        }
+        assert_eq!(h.cpu.len(), MONITOR_HISTORY_LEN);
+        assert_eq!(h.mem.len(), MONITOR_HISTORY_LEN);
+        s.cpu_pct = Some(95.0);
+        s.mem_used_kb = 95;
+        s.disk_pct = Some(91);
+        let warn = MonitorHistory::warning(&s).expect("should warn");
+        assert!(warn.contains("CPU"));
+        assert!(warn.contains("MEM"));
+        assert!(warn.contains("DISK"));
+        // Only one metric over threshold still warns.
+        s.mem_used_kb = 95;
+        s.cpu_pct = Some(10.0);
+        s.disk_pct = Some(10);
+        let warn = MonitorHistory::warning(&s).expect("should warn for memory");
+        assert!(!warn.contains("CPU"));
+        assert!(warn.contains("MEM"));
+        // All metrics low -> no warning.
+        s.mem_used_kb = 10;
+        assert_eq!(MonitorHistory::warning(&s), None);
     }
 }

@@ -26,6 +26,7 @@ use crate::settings::{
     self, DEFAULT_FONT_SIZE, DEFAULT_LINE_HEIGHT, MAX_FONT_SIZE, MAX_LINE_HEIGHT, MIN_FONT_SIZE,
     MIN_LINE_HEIGHT, Settings,
 };
+use crate::editor::{self, EditorAction, EditorSession, SaveOutcome, SyntaxCache};
 use crate::sftp::{self, SftpPanel};
 use crate::snippets::{self, Snippet};
 use crate::theme::{self, Theme};
@@ -43,10 +44,35 @@ struct SshConnectMsg {
     result: Result<Session, String>,
 }
 
+const MAX_AUTO_RECONNECT_ATTEMPTS: u32 = 5;
+
+fn auto_reconnect_delay(attempt: u32) -> Duration {
+    // attempt is 0-based: 2s, 4s, 8s, 16s, 30s
+    Duration::from_secs(match attempt {
+        0 => 2,
+        1 => 4,
+        2 => 8,
+        3 => 16,
+        _ => 30,
+    })
+}
+
+#[derive(Default)]
+struct AutoReconnect {
+    /// Only auto-reconnect if this pane had connected successfully at least once, so a typo in
+    /// host/password does not trigger an endless retry loop.
+    had_connection: bool,
+    attempts: u32,
+    next_at: Option<Instant>,
+    cancelled: bool,
+}
+
 struct Pane {
     id: u64,
     profile: Profile,
     state: PaneState,
+    broadcast_enabled: bool,
+    auto_reconnect: AutoReconnect,
 }
 
 enum PaneState {
@@ -64,6 +90,7 @@ enum PaneAction {
     CopyAiDebug,
     ToggleAutoRecord,
     Reconnect,
+    CancelAutoReconnect,
     OpenUrl(String),
 }
 
@@ -87,6 +114,8 @@ impl Tab {
                 id: pane_id,
                 profile,
                 state,
+                broadcast_enabled: true,
+                auto_reconnect: AutoReconnect::default(),
             }],
             layout: PaneNode::Leaf(pane_id),
             active_pane: pane_id,
@@ -159,6 +188,8 @@ struct TerminalView {
     auto_record_last_flush: Instant,
     auto_record_sig: (usize, u64),
     broadcast_buf: Vec<u8>,
+    /// Auto-reconnect countdown shown in the disconnect banner (set by App::tick_auto_reconnect).
+    reconnect_note: Option<String>,
 }
 
 impl TerminalView {
@@ -185,6 +216,7 @@ impl TerminalView {
             auto_record_last_flush: Instant::now(),
             auto_record_sig: (0, 0),
             broadcast_buf: Vec::new(),
+            reconnect_note: None,
         }
     }
 
@@ -603,7 +635,7 @@ impl TerminalView {
             painter.galley(pos, galley, PREEDIT_COLOR);
         }
 
-        if has_focus {
+        if has_focus && allow_input {
             let cursor_rect = self.cursor_rect;
             ui.output_mut(|output| {
                 output.ime = Some(egui::output::IMEOutput {
@@ -632,10 +664,18 @@ impl TerminalView {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 10.0;
                                 ui.label(
-                                    RichText::new(lang.tr(
-                                        "会话已断开 / 已退出",
-                                        "Session disconnected / exited",
-                                    ))
+                                    RichText::new(match &self.reconnect_note {
+                                        Some(note) => format!(
+                                            "{}：{note}",
+                                            lang.tr("会话已断开", "Session disconnected")
+                                        ),
+                                        None => lang
+                                            .tr(
+                                                "会话已断开 / 已退出",
+                                                "Session disconnected / exited",
+                                            )
+                                            .to_owned(),
+                                    })
                                     .size(12.0)
                                     .color(palette.text_primary),
                                 );
@@ -652,6 +692,23 @@ impl TerminalView {
                                     .clicked()
                                 {
                                     pane_action = PaneAction::Reconnect;
+                                }
+                                if self.reconnect_note.is_some()
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(
+                                                    lang.tr("停止自动重连", "Stop auto-reconnect"),
+                                                )
+                                                .size(12.0)
+                                                .color(palette.text_primary),
+                                            )
+                                            .fill(palette.surface_bg)
+                                            .stroke(Stroke::new(1.0, palette.border)),
+                                        )
+                                        .clicked()
+                                {
+                                    pane_action = PaneAction::CancelAutoReconnect;
                                 }
                             });
                         });
@@ -1354,6 +1411,8 @@ struct ProfileForm {
     secret: String,
     keepalive_secs: String,
     local_forwards: String,
+    jump_hosts: String,
+    jump_secret: String,
     error: String,
 }
 
@@ -1373,6 +1432,8 @@ impl ProfileForm {
             secret: String::new(),
             keepalive_secs: profiles::default_keepalive().to_string(),
             local_forwards: String::new(),
+            jump_hosts: String::new(),
+            jump_secret: String::new(),
             error: String::new(),
         }
     }
@@ -1393,12 +1454,14 @@ impl ProfileForm {
                 auth,
                 keepalive_secs,
                 local_forwards,
+                jump_hosts,
             } => {
                 form.host = host.clone();
                 form.port = port.to_string();
                 form.username = username.clone();
                 form.keepalive_secs = keepalive_secs.to_string();
                 form.local_forwards = profiles::format_port_forwards(local_forwards);
+                form.jump_hosts = profiles::format_jump_hosts(jump_hosts);
                 match auth {
                     AuthKind::Password => {
                         form.use_key = false;
@@ -1454,6 +1517,7 @@ impl ProfileForm {
                     .map_err(|_| "心跳保活间隔必须是非负整数（秒）".to_owned())?
             };
             let local_forwards = profiles::parse_port_forwards(&self.local_forwards)?;
+            let jump_hosts = profiles::parse_jump_hosts(&self.jump_hosts)?;
             SessionKind::Ssh {
                 host: host.to_owned(),
                 port,
@@ -1461,6 +1525,7 @@ impl ProfileForm {
                 auth,
                 keepalive_secs,
                 local_forwards,
+                jump_hosts,
             }
         } else {
             let shell = self.shell.trim();
@@ -1590,6 +1655,11 @@ struct PaletteItem {
     action: PaletteAction,
 }
 
+struct OpenEditorTab {
+    owner_tab_id: u64,
+    session: EditorSession,
+}
+
 pub struct App {
     profiles: Vec<Profile>,
     snippets: Vec<Snippet>,
@@ -1607,6 +1677,11 @@ pub struct App {
     preview_transcript: Option<TranscriptPreview>,
     pending_host_key: Option<HostKeyPrompt>,
     key_vault: KeyVaultState,
+    open_editors: Vec<OpenEditorTab>,
+    active_editor: usize,
+    editor_window_open: bool,
+    close_after_save: std::collections::HashSet<usize>,
+    syntax_cache: SyntaxCache,
     command_palette: CommandPaletteState,
     settings: Settings,
     settings_open: bool,
@@ -1675,6 +1750,11 @@ impl App {
             preview_transcript: None,
             pending_host_key: None,
             key_vault: KeyVaultState::default(),
+            open_editors: Vec::new(),
+            active_editor: 0,
+            editor_window_open: false,
+            close_after_save: std::collections::HashSet::new(),
+            syntax_cache: SyntaxCache::new(),
             command_palette: CommandPaletteState::default(),
             settings,
             settings_open: false,
@@ -1841,6 +1921,7 @@ impl App {
                 auth,
                 keepalive_secs,
                 local_forwards,
+                jump_hosts,
             } => {
                 let secret = profiles::load_secret(&profile.name);
                 if matches!(auth, AuthKind::Password) && secret.is_none() {
@@ -1878,6 +1959,7 @@ impl App {
                 let auth = auth.clone();
                 let keepalive_secs = *keepalive_secs;
                 let local_forwards = local_forwards.clone();
+                let jump_hosts = jump_hosts.clone();
                 crate::session::runtime().spawn(async move {
                     let result = Session::spawn_ssh(
                         ctx2.clone(),
@@ -1890,6 +1972,7 @@ impl App {
                         secret,
                         keepalive_secs,
                         local_forwards,
+                        jump_hosts,
                         hk_tx,
                     )
                     .await;
@@ -1956,6 +2039,7 @@ impl App {
                 auth,
                 keepalive_secs,
                 local_forwards,
+                jump_hosts,
             } => {
                 let secret = profiles::load_secret(&profile.name);
                 if matches!(auth, AuthKind::Password) && secret.is_none() {
@@ -1991,6 +2075,7 @@ impl App {
                 let auth = auth.clone();
                 let keepalive_secs = *keepalive_secs;
                 let local_forwards = local_forwards.clone();
+                let jump_hosts = jump_hosts.clone();
                 crate::session::runtime().spawn(async move {
                     let result = Session::spawn_ssh(
                         ctx2.clone(),
@@ -2003,6 +2088,7 @@ impl App {
                         secret,
                         keepalive_secs,
                         local_forwards,
+                        jump_hosts,
                         hk_tx,
                     )
                     .await;
@@ -2047,6 +2133,8 @@ impl App {
                     id: new_pane_id,
                     profile: local_profile,
                     state,
+                    broadcast_enabled: true,
+                    auto_reconnect: AutoReconnect::default(),
                 });
                 tab.active_pane = new_pane_id;
                 tab.focus_active();
@@ -2113,6 +2201,98 @@ impl App {
         self.switch_tab(next);
     }
 
+    /// Drive automatic reconnection for dropped SSH sessions: short exponential backoff, capped
+    /// attempts, and never for clean shell exits (`exit`) or during the first failed connect.
+    fn tick_auto_reconnect(&mut self, ctx: &egui::Context) {
+        let global_on = self.settings.ssh_auto_reconnect;
+        let now = Instant::now();
+        let mut to_reconnect: Vec<(usize, u64)> = Vec::new();
+        for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
+            for pane in tab.panes.iter_mut() {
+                let ar = &mut pane.auto_reconnect;
+                if !pane.profile.is_ssh() || !global_on || ar.cancelled {
+                    ar.next_at = None;
+                    if let PaneState::Terminal(view) = &mut pane.state {
+                        view.reconnect_note = None;
+                    }
+                    continue;
+                }
+                match &mut pane.state {
+                    PaneState::Terminal(view) => {
+                        let exited = view.session.exited.load(Ordering::SeqCst);
+                        if !exited {
+                            ar.next_at = None;
+                            view.reconnect_note = None;
+                            continue;
+                        }
+                        let clean_exit = view.session.exited_cleanly.load(Ordering::SeqCst);
+                        if clean_exit || !ar.had_connection {
+                            ar.next_at = None;
+                            view.reconnect_note = None;
+                            continue;
+                        }
+                        if ar.attempts >= MAX_AUTO_RECONNECT_ATTEMPTS {
+                            ar.next_at = None;
+                            view.reconnect_note = Some(format!(
+                                "自动重连已达上限（{MAX_AUTO_RECONNECT_ATTEMPTS} 次），请手动重连"
+                            ));
+                            continue;
+                        }
+                        let at = match ar.next_at {
+                            Some(at) => at,
+                            None => {
+                                ar.attempts += 1;
+                                let at = now + auto_reconnect_delay(ar.attempts - 1);
+                                ar.next_at = Some(at);
+                                at
+                            }
+                        };
+                        if now >= at {
+                            ar.next_at = None;
+                            view.reconnect_note = Some("正在自动重连…".to_owned());
+                            to_reconnect.push((tab_idx, pane.id));
+                        } else {
+                            let remain = at.saturating_duration_since(now).as_secs().max(1);
+                            view.reconnect_note = Some(format!(
+                                "{remain} 秒后自动重连（第 {}/{} 次）",
+                                ar.attempts, MAX_AUTO_RECONNECT_ATTEMPTS
+                            ));
+                            ctx.request_repaint_after(Duration::from_millis(500));
+                        }
+                    }
+                    PaneState::Failed { .. } => {
+                        if !ar.had_connection {
+                            ar.next_at = None;
+                            continue;
+                        }
+                        if ar.attempts >= MAX_AUTO_RECONNECT_ATTEMPTS {
+                            ar.next_at = None;
+                            continue;
+                        }
+                        match ar.next_at {
+                            Some(at) if now >= at => {
+                                ar.next_at = None;
+                                to_reconnect.push((tab_idx, pane.id));
+                            }
+                            Some(_) => {
+                                ctx.request_repaint_after(Duration::from_millis(500));
+                            }
+                            None => {
+                                ar.attempts += 1;
+                                ar.next_at = Some(now + auto_reconnect_delay(ar.attempts - 1));
+                                ctx.request_repaint_after(Duration::from_millis(500));
+                            }
+                        }
+                    }
+                    PaneState::Connecting { .. } => {}
+                }
+            }
+        }
+        for (tab_idx, pane_id) in to_reconnect {
+            self.reconnect_pane(ctx, tab_idx, pane_id);
+        }
+    }
+
     fn drain_messages(&mut self, ctx: &egui::Context) {
         let default_font_size = self.settings.font_size;
         let auto_record = self.settings.auto_record;
@@ -2133,6 +2313,12 @@ impl App {
                                         ctx.clone(),
                                     ));
                                 }
+                            pane.auto_reconnect.attempts = 0;
+                            pane.auto_reconnect.next_at = None;
+                            pane.auto_reconnect.cancelled = false;
+                            if session.ssh_handle().is_some() {
+                                pane.auto_reconnect.had_connection = true;
+                            }
                             let view = TerminalView::new(
                                 session,
                                 pane.id,
@@ -2152,6 +2338,80 @@ impl App {
                 self.pending_host_key = Some(prompt);
             }
         while let Ok(message) = self.sftp_rx.try_recv() {
+            match &message.event {
+                sftp::SftpEvent::FileContent { path, result, append } => {
+                    if let Some(open) = self.open_editors.iter_mut().find(|o| o.session.remote_path == *path) {
+                        match result {
+                            Ok(chunk) => {
+                                if *append {
+                                    open.session.apply_loaded_more(
+                                        chunk.text.clone(),
+                                        chunk.next_offset,
+                                        chunk.truncated,
+                                        chunk.total_size,
+                                    );
+                                } else {
+                                    open.session.apply_loaded(
+                                        chunk.text.clone(),
+                                        chunk.next_offset,
+                                        chunk.truncated,
+                                        chunk.total_size,
+                                        chunk.mtime,
+                                    );
+                                }
+                                if let Some(panel) = self.tabs.iter_mut()
+                                    .find(|t| t.id == message.tab_id)
+                                    .and_then(|t| t.sftp.as_mut()) {
+                                    panel.status = format!("已打开 {}", open.session.file_name());
+                                }
+                            }
+                            Err(err) => {
+                                open.session.loading = false;
+                                open.session.loading_more = false;
+                                open.session.error = err.clone();
+                            }
+                        }
+                    }
+                }
+                sftp::SftpEvent::FileSaved { path, outcome } => {
+                    let mut saved_idx: Option<usize> = None;
+                    let saved_ok = matches!(outcome, SaveOutcome::Saved { .. });
+                    let conflicted = matches!(outcome, SaveOutcome::Conflict { .. });
+                    for (i, open) in self.open_editors.iter_mut().enumerate() {
+                        if open.session.remote_path == *path {
+                            open.session.apply_saved(outcome.clone());
+                            saved_idx = Some(i);
+                        }
+                    }
+                    if let Some(idx) = saved_idx {
+                        if conflicted {
+                            self.close_after_save.remove(&idx);
+                        }
+                        let close_after = self.close_after_save.remove(&idx);
+                        if close_after && saved_ok {
+                            self.open_editors.remove(idx);
+                            self.close_after_save.clear();
+                            if self.open_editors.is_empty() {
+                                self.editor_window_open = false;
+                                self.active_editor = 0;
+                            } else if self.active_editor >= self.open_editors.len() {
+                                self.active_editor = self.open_editors.len() - 1;
+                            }
+                        }
+                        // Keep the SFTP panel listing in sync (size/mtime changed after save).
+                        if saved_ok
+                            && let Some(panel) = self
+                                .tabs
+                                .iter_mut()
+                                .find(|t| t.id == message.tab_id)
+                                .and_then(|t| t.sftp.as_mut())
+                        {
+                            panel.refresh_pending = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
             if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == message.tab_id)
                 && let Some(panel) = tab.sftp.as_mut() {
                     panel.handle_event(message.event);
@@ -2160,6 +2420,7 @@ impl App {
         while let Ok(message) = self.monitor_rx.try_recv() {
             if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == message.tab_id)
                 && let Some(mon) = tab.monitor.as_mut() {
+                    mon.history.push(&message.stats);
                     mon.stats = Some(message.stats);
                 }
         }
@@ -4268,6 +4529,23 @@ impl App {
                                         .hint_text("每行一条：3307:127.0.0.1:3306"),
                                 );
                                 ui.end_row();
+
+                                ui.label("跳板机链 (-J)");
+                                ui.add(
+                                    TextEdit::singleline(&mut form.jump_hosts)
+                                        .desired_width(240.0)
+                                        .hint_text("可选：user@jump1,jump2:2222（多级用逗号分隔）"),
+                                );
+                                ui.end_row();
+
+                                ui.label("跳板机密码");
+                                ui.add(
+                                    TextEdit::singleline(&mut form.jump_secret)
+                                        .desired_width(240.0)
+                                        .password(true)
+                                        .hint_text("可选；所有跳板机共用，存入系统凭据库"),
+                                );
+                                ui.end_row();
                             } else {
                                 ui.label("Shell 路径");
                                 ui.add(
@@ -4373,6 +4651,25 @@ impl App {
                             profiles::delete_secret(old);
                         }
                 }
+                if !form.jump_secret.is_empty()
+                    && let SessionKind::Ssh {
+                        username,
+                        jump_hosts,
+                        ..
+                    } = &profile.kind
+                {
+                    for jump in jump_hosts {
+                        let jump_user = if jump.username.trim().is_empty() {
+                            username.as_str()
+                        } else {
+                            jump.username.as_str()
+                        };
+                        let key = profiles::jump_secret_key(&jump.host, jump_user);
+                        if let Err(error) = profiles::save_secret(&key, &form.jump_secret) {
+                            self.status = format!("跳板机密码保存失败: {error}");
+                        }
+                    }
+                }
                 if let Err(error) = profiles::save_profiles(&self.profiles) {
                     self.status = error;
                 }
@@ -4399,6 +4696,7 @@ impl App {
         let tx = self.sftp_tx.clone();
         let ctx2 = ctx.clone();
         let max_w = (ctx.content_rect().width() * 0.45).clamp(280.0, 520.0);
+        let mut edit_request: Option<(u64, String)> = None;
         egui::Panel::right("sftp_panel")
             .resizable(true)
             .default_size(340.0)
@@ -4415,11 +4713,308 @@ impl App {
                 if let Some(tab) = self.tabs.get_mut(active) {
                     let tab_id = tab.id;
                     let handle = tab.ssh_handle();
-                    if let Some(panel) = tab.sftp.as_mut() {
-                        panel.ui(ui, &ctx2, tab_id, &tx, handle, palette);
+                    if let Some(panel) = tab.sftp.as_mut()
+                        && let Some(remote_path) = panel.ui(ui, &ctx2, tab_id, &tx, handle, palette) {
+                            edit_request = Some((tab_id, remote_path));
+                        }
+                }
+            });
+        if let Some((tab_id, remote_path)) = edit_request {
+            self.open_remote_editor(ctx, tab_id, remote_path);
+        }
+    }
+
+    fn find_sftp_session(&self, tab_id: u64) -> Option<std::sync::Arc<russh_sftp::client::SftpSession>> {
+        self.tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.sftp.as_ref())
+            .and_then(|p| p.sftp_session())
+    }
+
+    fn open_remote_editor(&mut self, ctx: &egui::Context, tab_id: u64, remote_path: String) {
+        self.editor_window_open = true;
+        if let Some(idx) = self.open_editors.iter().position(|o| o.session.remote_path == remote_path) {
+            self.active_editor = idx;
+            self.open_editors[idx].session.focus_code_once = true;
+            return;
+        }
+        let Some(sftp) = self.find_sftp_session(tab_id) else {
+            self.status = "该标签页的 SFTP 连接尚未就绪".to_owned();
+            return;
+        };
+        self.open_editors.push(OpenEditorTab {
+            owner_tab_id: tab_id,
+            session: EditorSession::new_loading(remote_path.clone()),
+        });
+        self.active_editor = self.open_editors.len() - 1;
+        sftp::spawn_read_file_chunk(
+            sftp,
+            tab_id,
+            remote_path,
+            0,
+            editor::INITIAL_READ_LIMIT,
+            false,
+            self.sftp_tx.clone(),
+            ctx.clone(),
+        );
+    }
+
+    fn save_remote_editor(&mut self, ctx: &egui::Context, idx: usize, force: bool) {
+        let Some(owner_tab_id) = self.open_editors.get(idx).map(|o| o.owner_tab_id) else { return };
+        if self.open_editors[idx].session.saving
+            || self.open_editors[idx].session.loading
+            || self.open_editors[idx].session.loading_more
+        {
+            return;
+        }
+        // Never write back a partially loaded file: it would silently truncate the remote tail.
+        if self.open_editors[idx].session.truncated {
+            self.open_editors[idx].session.error =
+                "当前只加载了文件的一部分，直接保存会覆盖丢失后面的内容。请先点击「加载剩余内容」加载完整文件后再保存。"
+                    .to_owned();
+            return;
+        }
+        let Some(sftp) = self.find_sftp_session(owner_tab_id) else {
+            self.open_editors[idx].session.error = "SFTP 连接已断开，请重新连接后再保存（本地草稿已保留）".to_owned();
+            return;
+        };
+        let open = &mut self.open_editors[idx];
+        open.session.saving = true;
+        open.session.error.clear();
+        let base_mtime = open.session.base_mtime;
+        let base_size = open.session.base_size;
+        let content_to_save = open.session.content_for_save();
+        sftp::spawn_write_remote_file(
+            sftp,
+            owner_tab_id,
+            open.session.remote_path.clone(),
+            content_to_save,
+            base_mtime,
+            base_size,
+            force,
+            self.sftp_tx.clone(),
+            ctx.clone(),
+        );
+    }
+
+    fn reload_remote_editor(&mut self, ctx: &egui::Context, idx: usize) {
+        let Some(owner_tab_id) = self.open_editors.get(idx).map(|o| o.owner_tab_id) else { return };
+        let Some(sftp) = self.find_sftp_session(owner_tab_id) else {
+            self.open_editors[idx].session.error = "SFTP 连接已断开".to_owned();
+            return;
+        };
+        let open = &mut self.open_editors[idx];
+        open.session.loading = true;
+        open.session.error.clear();
+        open.session.loaded_bytes = 0;
+        sftp::spawn_read_file_chunk(
+            sftp,
+            owner_tab_id,
+            open.session.remote_path.clone(),
+            0,
+            editor::INITIAL_READ_LIMIT,
+            false,
+            self.sftp_tx.clone(),
+            ctx.clone(),
+        );
+    }
+
+    fn load_more_remote_editor(&mut self, ctx: &egui::Context, idx: usize) {
+        let Some(owner_tab_id) = self.open_editors.get(idx).map(|o| o.owner_tab_id) else { return };
+        if self.open_editors[idx].session.loading_more || !self.open_editors[idx].session.truncated {
+            return;
+        }
+        let Some(sftp) = self.find_sftp_session(owner_tab_id) else {
+            self.open_editors[idx].session.error = "SFTP 连接已断开".to_owned();
+            return;
+        };
+        let open = &mut self.open_editors[idx];
+        open.session.loading_more = true;
+        sftp::spawn_read_file_chunk(
+            sftp,
+            owner_tab_id,
+            open.session.remote_path.clone(),
+            open.session.loaded_bytes,
+            editor::INITIAL_READ_LIMIT,
+            true,
+            self.sftp_tx.clone(),
+            ctx.clone(),
+        );
+    }
+
+    fn request_close_editor_tab(&mut self, idx: usize) {
+        if idx >= self.open_editors.len() {
+            return;
+        }
+        if self.open_editors[idx].session.is_dirty() {
+            self.open_editors[idx].session.close_confirm = true;
+            self.editor_window_open = true;
+        } else {
+            self.open_editors.remove(idx);
+            if self.open_editors.is_empty() {
+                self.editor_window_open = false;
+                self.active_editor = 0;
+            } else if self.active_editor >= self.open_editors.len() {
+                self.active_editor = self.open_editors.len() - 1;
+            }
+        }
+    }
+
+    fn show_remote_editor_window(&mut self, ctx: &egui::Context) {
+        if !self.editor_window_open || self.open_editors.is_empty() {
+            if self.open_editors.is_empty() {
+                self.editor_window_open = false;
+            }
+            return;
+        }
+        if self.active_editor >= self.open_editors.len() {
+            self.active_editor = 0;
+        }
+
+        for open in &mut self.open_editors {
+            open.session.maybe_autosave_draft();
+        }
+
+        let palette = self.current_palette();
+        let other_modal_open = self.editing.is_some()
+            || self.editing_snippet.is_some()
+            || self.export_form.is_some()
+            || self.preview_transcript.is_some()
+            || self.pending_host_key.is_some()
+            || self.key_vault.open
+            || self.command_palette.open
+            || self.settings_open
+            || self.io_dialog_open
+            || self.renaming_tab.is_some()
+            || self
+                .open_editors
+                .iter()
+                .any(|o| o.session.has_blocking_dialog());
+        let mut open_flag = self.editor_window_open;
+        let mut tab_to_close: Option<usize> = None;
+        let mut tab_to_select: Option<usize> = None;
+        let mut pending_action: Option<(usize, EditorAction)> = None;
+        let mut minimize_to_terminal = false;
+
+        egui::Window::new("远程文件编辑器")
+            .id(egui::Id::unique("remote_file_editor_window"))
+            .open(&mut open_flag)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([880.0, 600.0])
+            .default_pos([90.0, 68.0])
+            .min_width(560.0)
+            .min_height(360.0)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (idx, open) in self.open_editors.iter().enumerate() {
+                        let is_active = idx == self.active_editor;
+                        let dirty = open.session.is_dirty();
+                        let title = format!(
+                            "{}{}{}",
+                            open.session.file_name(),
+                            if dirty { " ●" } else { "" },
+                            "",
+                        );
+                        let btn = egui::Button::new(
+                            RichText::new(title).size(12.0).color(if is_active {
+                                Color32::WHITE
+                            } else {
+                                palette.text_secondary
+                            }),
+                        )
+                        .fill(if is_active { palette.accent } else { palette.surface_bg })
+                        .corner_radius(CornerRadius::same(5));
+                        if ui.add(btn).on_hover_text(&open.session.remote_path).clicked() {
+                            tab_to_select = Some(idx);
+                        }
+                        if ui.small_button("×").on_hover_text("关闭此文件").clicked() {
+                            tab_to_close = Some(idx);
+                        }
+                    }
+                    ui.separator();
+                    if ui
+                        .small_button("返回终端（保留文件）")
+                        .on_hover_text("暂时最小化编辑器到状态栏去执行命令，点状态栏按钮即可恢复")
+                        .clicked()
+                    {
+                        minimize_to_terminal = true;
+                    }
+                });
+                ui.separator();
+
+                if let Some(open) = self.open_editors.get_mut(self.active_editor) {
+                    let idx = self.active_editor;
+                    // Keep keyboard focus inside the editor unless another modal owns it.
+                    // This overrides stale focus on the terminal, which stays input-locked.
+                    if !other_modal_open {
+                        let te_id = open.session.text_edit_id();
+                        let search_id = open.session.search_input_id();
+                        let goto_id = open.session.goto_input_id();
+                        let replace_id = open.session.replace_input_id();
+                        let editor_has_focus = ui.ctx().memory(|m| {
+                            m.focused().is_some_and(|id| {
+                                id == te_id
+                                    || id == search_id
+                                    || id == goto_id
+                                    || id == replace_id
+                            })
+                        });
+                        if !editor_has_focus {
+                            let target = open.session.preferred_focus_id();
+                            ui.ctx().memory_mut(|m| m.request_focus(target));
+                        }
+                    }
+                    let action = open.session.ui(ui, &mut self.syntax_cache, &palette);
+                    if action != EditorAction::None {
+                        pending_action = Some((idx, action));
                     }
                 }
             });
+
+        if minimize_to_terminal {
+            self.editor_window_open = false;
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.focus_active();
+            }
+        }
+        if let Some(idx) = tab_to_select {
+            self.active_editor = idx;
+        }
+        if let Some(idx) = tab_to_close {
+            self.request_close_editor_tab(idx);
+        }
+        if let Some((idx, action)) = pending_action {
+            match action {
+                EditorAction::Save => self.save_remote_editor(ctx, idx, false),
+                EditorAction::ForceSave => self.save_remote_editor(ctx, idx, true),
+                EditorAction::Reload => self.reload_remote_editor(ctx, idx),
+                EditorAction::LoadMore => self.load_more_remote_editor(ctx, idx),
+                EditorAction::SaveThenClose => {
+                    self.save_remote_editor(ctx, idx, false);
+                    self.close_after_save.insert(idx);
+                }
+                EditorAction::CloseDiscard => {
+                    self.open_editors.remove(idx);
+                    if self.open_editors.is_empty() {
+                        self.editor_window_open = false;
+                        self.active_editor = 0;
+                    } else if self.active_editor >= self.open_editors.len() {
+                        self.active_editor = self.open_editors.len() - 1;
+                    }
+                }
+                EditorAction::None => {}
+            }
+        }
+
+        if !open_flag && self.editor_window_open {
+            self.editor_window_open = false;
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.focus_active();
+            }
+        }
     }
 
     fn show_active_terminal(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -4438,6 +5033,7 @@ impl App {
             && self.pending_host_key.is_none()
             && !self.key_vault.open
             && !self.command_palette.open
+            && !self.editor_window_open
             && !self.settings_open
             && !self.io_dialog_open
             && self.renaming_tab.is_none();
@@ -4593,6 +5189,50 @@ impl App {
                             if action != PaneAction::None {
                                 pending_action = Some((pane_id, action));
                             }
+                            // Per-pane broadcast opt-out toggle (small icon in corner)
+                            if broadcast_on && multi_pane {
+                                let palette = UiPalette::from_theme(active_theme);
+                                let btn_rect = Rect::from_min_size(
+                                    Pos2::new(inner_rect.max.x - 26.0, inner_rect.max.y - 24.0),
+                                    vec2(22.0, 20.0),
+                                );
+                                let btn_resp = ui.interact(
+                                    btn_rect,
+                                    egui::Id::unique(("broadcast_toggle", pane_id)),
+                                    Sense::click(),
+                                );
+                                let is_enabled = pane.broadcast_enabled;
+                                let bg = if btn_resp.hovered() {
+                                    palette.hover_bg
+                                } else if is_enabled {
+                                    palette.accent_soft
+                                } else {
+                                    Color32::from_rgba_unmultiplied(0, 0, 0, 120)
+                                };
+                                ui.painter().rect_filled(
+                                    btn_rect.shrink(2.0),
+                                    CornerRadius::same(4),
+                                    bg,
+                                );
+                                let icon_color = if is_enabled {
+                                    palette.accent
+                                } else {
+                                    palette.text_muted
+                                };
+                                ui.painter().text(
+                                    btn_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    if is_enabled { "📢" } else { "🔇" },
+                                    FontId::proportional(12.0),
+                                    icon_color,
+                                );
+                                if btn_resp.clicked() {
+                                    pane.broadcast_enabled = !pane.broadcast_enabled;
+                                }
+                                if btn_resp.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                            }
                         }
                     }
                 }
@@ -4618,7 +5258,7 @@ impl App {
 
             if let Some((src_pane, bytes)) = broadcast_payload {
                 for pane in &mut tab.panes {
-                    if pane.id != src_pane
+                    if pane.id != src_pane && pane.broadcast_enabled
                         && let PaneState::Terminal(view) = &mut pane.state
                     {
                         view.session.write(&bytes);
@@ -4673,7 +5313,34 @@ impl App {
                 PaneAction::ExportTranscript => self.open_export_transcript(),
                 PaneAction::CopyAiDebug => self.copy_ai_debug_context(ctx, active, pane_id),
                 PaneAction::ToggleAutoRecord => self.toggle_pane_auto_record(active, pane_id),
-                PaneAction::Reconnect => self.reconnect_pane(ctx, active, pane_id),
+                PaneAction::Reconnect => {
+                    if let Some(pane) = self
+                        .tabs
+                        .get_mut(active)
+                        .and_then(|tab| tab.panes.iter_mut().find(|p| p.id == pane_id))
+                    {
+                        pane.auto_reconnect.attempts = 0;
+                        pane.auto_reconnect.next_at = None;
+                        pane.auto_reconnect.cancelled = false;
+                        if let PaneState::Terminal(view) = &mut pane.state {
+                            view.reconnect_note = None;
+                        }
+                    }
+                    self.reconnect_pane(ctx, active, pane_id);
+                }
+                PaneAction::CancelAutoReconnect => {
+                    if let Some(pane) = self
+                        .tabs
+                        .get_mut(active)
+                        .and_then(|tab| tab.panes.iter_mut().find(|p| p.id == pane_id))
+                    {
+                        pane.auto_reconnect.cancelled = true;
+                        pane.auto_reconnect.next_at = None;
+                        if let PaneState::Terminal(view) = &mut pane.state {
+                            view.reconnect_note = None;
+                        }
+                    }
+                }
                 PaneAction::OpenUrl(url) => match highlight::open_url_in_browser(&url) {
                     Ok(()) => {
                         self.status = format!("{} {url}", lang.tr("已打开链接:", "Opened URL:"));
@@ -5111,6 +5778,30 @@ impl App {
                             settings_changed = true;
                         }
                         ui.end_row();
+
+                        // SSH auto reconnect
+                        ui.label(lang.tr("SSH 断线自动重连", "SSH Auto-Reconnect"));
+                        if ui
+                            .checkbox(
+                                &mut self.settings.ssh_auto_reconnect,
+                                lang.tr(
+                                    "SSH 连接意外断开后按退避间隔自动重连（最多 5 次）",
+                                    "Reconnect dropped SSH sessions with backoff (up to 5 tries)",
+                                ),
+                            )
+                            .changed()
+                        {
+                            settings_changed = true;
+                            if !self.settings.ssh_auto_reconnect {
+                                for tab in &mut self.tabs {
+                                    for pane in &mut tab.panes {
+                                        pane.auto_reconnect.next_at = None;
+                                        pane.auto_reconnect.cancelled = true;
+                                    }
+                                }
+                            }
+                        }
+                        ui.end_row();
                     });
 
                 ui.separator();
@@ -5186,6 +5877,9 @@ impl App {
         let server_stats = active_tab
             .and_then(|t| t.monitor.as_ref())
             .and_then(|m| m.stats.clone());
+        let server_history = active_tab
+            .and_then(|t| t.monitor.as_ref())
+            .map(|m| m.history.clone());
         let (dot_color, session_info, dims_info) = match active_tab {
             Some(tab) => match tab.active_pane_ref().map(|p| &p.state) {
                 Some(PaneState::Terminal(view)) => {
@@ -5219,6 +5913,7 @@ impl App {
         };
 
         let mut toggle_monitor = false;
+        let mut reopen_editor_flag = false;
         let mut toggle_rec = false;
         let mut toggle_broadcast = false;
         let mut open_palette = false;
@@ -5238,6 +5933,28 @@ impl App {
                         .size(11.0)
                         .color(palette.text_muted),
                 );
+            }
+            if !self.open_editors.is_empty() {
+                let dirty_cnt = self.open_editors.iter().filter(|o| o.session.is_dirty()).count();
+                let label = if dirty_cnt > 0 {
+                    format!("📝 编辑器({}未存)", dirty_cnt)
+                } else {
+                    format!("📝 编辑器({})", self.open_editors.len())
+                };
+                let col = if dirty_cnt > 0 { palette.warning } else { palette.accent };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(label).size(10.5).color(col))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .min_size(vec2(0.0, 18.0)),
+                    )
+                    .on_hover_text("恢复打开远程文件编辑器窗口")
+                    .clicked()
+                {
+                    reopen_editor_flag = true;
+                }
+                ui_style::toolbar_divider(ui, palette);
             }
             if active_pane_id.is_some() {
                 let rec_text = if active_auto_rec { "● REC" } else { "○ REC" };
@@ -5404,6 +6121,25 @@ impl App {
                                         .color(level_color(cpu)),
                                 );
                             }
+                            if let Some(warn) = monitor::MonitorHistory::warning(stats) {
+                                ui.label(
+                                    RichText::new(format!("⚠ {warn}"))
+                                        .size(10.5)
+                                        .strong()
+                                        .color(palette.danger),
+                                )
+                                .on_hover_text("CPU / 内存 / 磁盘使用率超过 90% 阈值");
+                            }
+                            if let Some(hist) = &server_history {
+                                if hist.cpu.len() >= 2 {
+                                    ui.label(RichText::new("CPU").size(9.5).color(palette.text_muted));
+                                    paint_sparkline(ui, &hist.cpu, 100.0, palette.accent, palette);
+                                }
+                                if hist.mem.len() >= 2 {
+                                    ui.label(RichText::new("MEM").size(9.5).color(palette.text_muted));
+                                    paint_sparkline(ui, &hist.mem, 100.0, palette.warning, palette);
+                                }
+                            }
                         }
                 } else {
                     ui.label(
@@ -5418,6 +6154,15 @@ impl App {
             });
         });
 
+        if reopen_editor_flag && !self.open_editors.is_empty() {
+            self.editor_window_open = true;
+            let idx = self.active_editor.min(self.open_editors.len() - 1);
+            let session = &mut self.open_editors[idx].session;
+            session.focus_code_once = true;
+            session.last_focus_target = 0;
+            session.search_focus = false;
+            session.goto_focus = false;
+        }
         if toggle_rec && let Some(pid) = active_pane_id {
             self.toggle_pane_auto_record(self.active, pid);
         }
@@ -6061,33 +6806,73 @@ impl App {
     }
 }
 
+/// Draw a tiny rolling trend line (status bar monitor history) inside the current layout.
+fn paint_sparkline(
+    ui: &mut egui::Ui,
+    values: &std::collections::VecDeque<f32>,
+    max_value: f32,
+    color: Color32,
+    palette: &UiPalette,
+) {
+    if values.len() < 2 {
+        return;
+    }
+    let (rect, _) = ui.allocate_exact_size(vec2(52.0, 16.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(3), palette.input_bg);
+    let n = values.len();
+    let mut points = Vec::with_capacity(n);
+    for (i, v) in values.iter().enumerate() {
+        let x = rect.left() + 2.0 + (rect.width() - 4.0) * (i as f32 / (n - 1) as f32);
+        let frac = (*v / max_value).clamp(0.0, 1.0);
+        let y = rect.bottom() - 2.0 - (rect.height() - 4.0) * frac;
+        points.push(Pos2::new(x, y));
+    }
+    painter.add(egui::Shape::line(points, Stroke::new(1.2, color)));
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain_messages(&ctx);
+        self.tick_auto_reconnect(&ctx);
         self.flush_auto_records();
         let palette = self.current_palette();
 
-        // Handle OS drag-and-drop files onto the window for SFTP upload
+        // Handle OS drag-and-drop files onto the window for SFTP upload (multiple files queue up)
         let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
-        if !dropped_files.is_empty()
-            && let Some(path) = dropped_files.first().map(|f| f.path().to_path_buf()) {
-                let active = self.active;
-                let tx = self.sftp_tx.clone();
+        if !dropped_files.is_empty() {
+            let active = self.active;
+            let tx = self.sftp_tx.clone();
+            let paths: Vec<std::path::PathBuf> = dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
+            if !paths.is_empty() {
+                let mut drop_status: Option<String> = None;
                 if let Some(tab) = self.tabs.get_mut(active) {
                     let tab_id = tab.id;
                     if let Some(panel) = tab.sftp.as_mut() {
                         if panel.open && panel.is_ready() {
-                            panel.start_upload_file(&path, tab_id, &tx, &ctx);
+                            for path in &paths {
+                                panel.start_upload_file(path, tab_id, &tx, &ctx);
+                            }
                         } else {
-                            self.status = "请先打开 SFTP 面板并等待连接就绪后再拖入上传".to_owned();
+                            drop_status =
+                                Some("请先打开 SFTP 面板并等待连接就绪后再拖入上传".to_owned());
                         }
                     } else if tab.ssh_handle().is_some() {
                         self.toggle_sftp(&ctx);
-                        self.status = "已打开 SFTP 面板，连接就绪后再次拖入文件即可上传".to_owned();
+                        drop_status =
+                            Some("已打开 SFTP 面板，连接就绪后再次拖入文件即可上传".to_owned());
                     }
                 }
+                if let Some(msg) = drop_status {
+                    self.status = msg;
+                }
             }
+        }
 
         let (
             new_tab_shortcut,
@@ -6149,12 +6934,19 @@ impl eframe::App for App {
             || self.preview_transcript.is_some()
             || self.pending_host_key.is_some()
             || self.key_vault.open
+            || self.editor_window_open
             || self.command_palette.open
             || self.settings_open
             || self.io_dialog_open
             || self.renaming_tab.is_some();
 
-        if palette_shortcut && self.editing.is_none() && self.editing_snippet.is_none() {
+        // While the remote editor is open, all global shortcuts (Ctrl+K/T/, etc.) must stay
+        // disabled so they don't hijack keystrokes meant for the code / find / goto inputs.
+        if palette_shortcut
+            && self.editing.is_none()
+            && self.editing_snippet.is_none()
+            && (!modal_open || self.command_palette.open)
+        {
             if self.command_palette.open {
                 self.command_palette.open = false;
                 if let Some(tab) = self.tabs.get_mut(self.active) {
@@ -6165,10 +6957,14 @@ impl eframe::App for App {
             }
         }
 
-        if new_tab_shortcut {
+        if new_tab_shortcut && !modal_open {
             self.open_default_local(&ctx);
         }
-        if settings_shortcut && self.editing.is_none() {
+        if settings_shortcut
+            && self.editing.is_none()
+            && self.editing_snippet.is_none()
+            && (!modal_open || self.settings_open)
+        {
             if self.settings_open {
                 self.settings_open = false;
             } else {
@@ -6268,6 +7064,7 @@ impl eframe::App for App {
         self.show_host_key_prompt(&ctx);
         self.show_import_export_window(&ctx);
         self.show_key_vault_window(&ctx);
+        self.show_remote_editor_window(&ctx);
         self.show_command_palette(&ctx);
         self.show_settings_window(&ctx);
 
@@ -6433,5 +7230,20 @@ fn key_to_lower_letter(key: Key) -> Option<u8> {
         Key::Z => Some(b'z'),
         Key::Space => Some(b' '),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_reconnect_delay_backs_off_and_caps() {
+        assert_eq!(auto_reconnect_delay(0), std::time::Duration::from_secs(2));
+        assert_eq!(auto_reconnect_delay(1), std::time::Duration::from_secs(4));
+        assert_eq!(auto_reconnect_delay(2), std::time::Duration::from_secs(8));
+        assert_eq!(auto_reconnect_delay(3), std::time::Duration::from_secs(16));
+        assert_eq!(auto_reconnect_delay(4), std::time::Duration::from_secs(30));
+        assert_eq!(auto_reconnect_delay(99), std::time::Duration::from_secs(30));
     }
 }

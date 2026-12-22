@@ -24,6 +24,7 @@ pub struct Settings {
     pub language: String,
     pub auto_record: bool,
     pub log_highlight: bool,
+    pub ssh_auto_reconnect: bool,
 }
 
 impl Default for Settings {
@@ -40,6 +41,7 @@ impl Default for Settings {
             language: "zh".to_owned(),
             auto_record: false,
             log_highlight: true,
+            ssh_auto_reconnect: true,
         }
     }
 }
@@ -130,6 +132,7 @@ mod tests {
             language: "EN".to_owned(),
             auto_record: true,
             log_highlight: true,
+            ssh_auto_reconnect: false,
         };
         s.sanitize();
         assert_eq!(s.font_size, MAX_FONT_SIZE);
