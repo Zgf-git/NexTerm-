@@ -64,9 +64,9 @@ jobs:
             <key>CFBundleIdentifier</key>
             <string>io.github.zgf-git.nexterm</string>
             <key>CFBundleVersion</key>
-            <string>0.1.1</string>
+            <string>0.1.2</string>
             <key>CFBundleShortVersionString</key>
-            <string>0.1.1</string>
+            <string>0.1.2</string>
             <key>CFBundleExecutable</key>
             <string>nexterm</string>
             <key>CFBundlePackageType</key>
