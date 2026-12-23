@@ -6,7 +6,7 @@
 
 本地终端 · SSH · SFTP · 远程文件在线编辑 · 服务器实时监控 · AI Agent 会话上下文沉淀与续接
 
-[![Version](https://img.shields.io/badge/Version-1.0.0-brightgreen.svg)](#安装与编译)
+[![Version](https://img.shields.io/badge/Version-1.0.1-brightgreen.svg)](#安装与编译)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#安装与编译)

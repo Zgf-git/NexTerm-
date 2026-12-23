@@ -46,6 +46,15 @@ struct SshConnectMsg {
 
 const MAX_AUTO_RECONNECT_ATTEMPTS: u32 = 5;
 
+/// Clear the transient "Reconnecting to …" status once a connection attempt finishes.
+/// The pane itself now reflects the live state (connected, or Failed with the error), so
+/// leaving the status in the status bar would be stale.
+fn clear_reconnect_status(status: &mut String, prefix: &str) {
+    if !prefix.is_empty() && status.starts_with(prefix) {
+        status.clear();
+    }
+}
+
 fn auto_reconnect_delay(attempt: u32) -> Duration {
     // attempt is 0-based: 2s, 4s, 8s, 16s, 30s
     Duration::from_secs(match attempt {
@@ -2330,11 +2339,13 @@ impl App {
     fn drain_messages(&mut self, ctx: &egui::Context) {
         let default_font_size = self.settings.font_size;
         let auto_record = self.settings.auto_record;
+        let reconnect_prefix = self.lang().tr("正在重连", "Reconnecting to");
         while let Ok(message) = self.ssh_rx.try_recv() {
             if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == message.tab_id)
                 && let Some(pane) = tab.panes.iter_mut().find(|p| p.id == message.pane_id) {
                     match message.result {
                         Ok(session) => {
+                            clear_reconnect_status(&mut self.status, reconnect_prefix);
                             if !session.forward_notes.is_empty() {
                                 self.status = session.forward_notes.join(" | ");
                             }
@@ -2362,6 +2373,7 @@ impl App {
                             pane.state = PaneState::Terminal(Box::new(view));
                         }
                         Err(error) => {
+                            clear_reconnect_status(&mut self.status, reconnect_prefix);
                             pane.state = PaneState::Failed { error };
                         }
                     }
@@ -7345,6 +7357,21 @@ fn key_to_lower_letter(key: Key) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_status_clears_when_connection_finishes() {
+        let mut zh = "正在重连 ubuntu@example.com:22…".to_owned();
+        clear_reconnect_status(&mut zh, "正在重连");
+        assert!(zh.is_empty());
+
+        let mut en = "Reconnecting to ubuntu@example.com:22…".to_owned();
+        clear_reconnect_status(&mut en, "Reconnecting to");
+        assert!(en.is_empty());
+
+        let mut other = "已发送：ls".to_owned();
+        clear_reconnect_status(&mut other, "正在重连");
+        assert_eq!(other, "已发送：ls");
+    }
 
     #[test]
     fn auto_reconnect_delay_backs_off_and_caps() {
