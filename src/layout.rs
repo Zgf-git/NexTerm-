@@ -93,6 +93,9 @@ impl PaneNode {
     }
 
     pub fn set_ratio(&mut self, split_id: u64, new_ratio: f32) -> bool {
+        if !new_ratio.is_finite() {
+            return false;
+        }
         match self {
             PaneNode::Leaf(_) => false,
             PaneNode::Split {
@@ -145,9 +148,15 @@ impl PaneNode {
                 second,
             } => {
                 let half = divider_thickness * 0.5;
+                // Guard geometry against corrupt/non-finite ratios from any source.
+                let ratio = if ratio.is_finite() {
+                    ratio.clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
                 match dir {
                     SplitDir::Horizontal => {
-                        let split_x = rect.min.x + rect.width() * *ratio;
+                        let split_x = rect.min.x + rect.width() * ratio;
                         let r1 = Rect::from_min_max(
                             rect.min,
                             Pos2::new((split_x - half).max(rect.min.x), rect.max.y),
@@ -170,7 +179,7 @@ impl PaneNode {
                         second.compute_rects(r2, divider_thickness, leaves, dividers);
                     }
                     SplitDir::Vertical => {
-                        let split_y = rect.min.y + rect.height() * *ratio;
+                        let split_y = rect.min.y + rect.height() * ratio;
                         let r1 = Rect::from_min_max(
                             rect.min,
                             Pos2::new(rect.max.x, (split_y - half).max(rect.min.y)),

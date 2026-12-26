@@ -334,6 +334,57 @@ impl Session {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn authenticate_handle(
+        handle: &mut client::Handle<SshHandler>,
+        host: &str,
+        port: u16,
+        username: &str,
+        auth: AuthKind,
+        secret: Option<String>,
+        auth_prefix: &str,
+    ) -> Result<(), String> {
+        match auth {
+            AuthKind::Password => {
+                let password = secret.unwrap_or_default();
+                let result = handle
+                    .authenticate_password(username, password)
+                    .await
+                    .map_err(|e| format!("{auth_prefix}密码认证失败 {username}@{host}:{port}: {e}"))?;
+                if !result.success() {
+                    return Err(format!("{auth_prefix}密码认证失败 {username}@{host}:{port}"));
+                }
+            }
+            AuthKind::Key { path } => {
+                let resolved_path = crate::keys::expand_key_path(&path);
+                if !resolved_path.is_file() {
+                    return Err(format!(
+                        "{auth_prefix}找不到私钥文件: {}（请重新上传或选择私钥）",
+                        resolved_path.display()
+                    ));
+                }
+                let key = load_secret_key(&resolved_path, secret.as_deref())
+                    .map_err(|e| format!("{auth_prefix}读取私钥失败 ({}): {e}", resolved_path.display()))?;
+                let hash = handle
+                    .best_supported_rsa_hash()
+                    .await
+                    .map_err(|e| format!("{auth_prefix}协商 RSA 签名算法失败: {e}"))?
+                    .flatten();
+                let result = handle
+                    .authenticate_publickey(
+                        username,
+                        PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+                    )
+                    .await
+                    .map_err(|e| format!("{auth_prefix}公钥认证失败 {username}@{host}:{port}: {e}"))?;
+                if !result.success() {
+                    return Err(format!("{auth_prefix}公钥认证失败 {username}@{host}:{port}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn connect_one(
         config: Arc<client::Config>,
         host: &str,
@@ -358,45 +409,54 @@ impl Session {
                 Some(msg) => msg,
                 None => format!("SSH 连接 {host}:{port} 失败: {err}"),
             })?;
+        Self::authenticate_handle(&mut handle, host, port, username, auth, secret, "").await?;
+        Ok(handle)
+    }
 
-        match auth {
-            AuthKind::Password => {
-                let password = secret.unwrap_or_default();
-                let result = handle
-                    .authenticate_password(username, password)
-                    .await
-                    .map_err(|e| format!("密码认证失败 {username}@{host}:{port}: {e}"))?;
-                if !result.success() {
-                    return Err(format!("密码认证失败 {username}@{host}:{port}"));
+    /// Open an SSH connection to `host` through an already-authenticated jump host using a
+    /// `direct-tcpip` channel, then authenticate on the new connection.
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_via_handle(
+        config: Arc<client::Config>,
+        jump: &Arc<client::Handle<SshHandler>>,
+        host: &str,
+        port: u16,
+        username: &str,
+        auth: AuthKind,
+        secret: Option<String>,
+        host_key_tx: StdSender<HostKeyPrompt>,
+        ctx: &egui::Context,
+        tunnel_label: &str,
+        auth_prefix: &str,
+    ) -> Result<client::Handle<SshHandler>, String> {
+        let channel = jump
+            .channel_open_direct_tcpip(host, port as u32, "127.0.0.1", 0)
+            .await
+            .map_err(|e| format!("{tunnel_label}打开隧道失败: {e}"))?;
+        let stream = channel.into_stream();
+        let error_slot = Arc::new(Mutex::new(None));
+        let handler = SshHandler {
+            host: host.to_owned(),
+            port,
+            error: Arc::clone(&error_slot),
+            host_key_tx,
+            ctx: ctx.clone(),
+        };
+        let mut handle = client::connect_stream(config, stream, handler)
+            .await
+            .map_err(|err| match error_slot.lock().ok().and_then(|slot| slot.clone()) {
+                Some(msg) => msg,
+                None => {
+                    let label = if tunnel_label.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{tunnel_label} ")
+                    };
+                    format!("{label}SSH 连接 {host}:{port} 失败: {err}")
                 }
-            }
-            AuthKind::Key { path } => {
-                let resolved_path = crate::keys::expand_key_path(&path);
-                if !resolved_path.is_file() {
-                    return Err(format!(
-                        "找不到私钥文件: {}（请重新上传或选择私钥）",
-                        resolved_path.display()
-                    ));
-                }
-                let key = load_secret_key(&resolved_path, secret.as_deref())
-                    .map_err(|e| format!("读取私钥失败 ({}): {e}", resolved_path.display()))?;
-                let hash = handle
-                    .best_supported_rsa_hash()
-                    .await
-                    .map_err(|e| format!("协商 RSA 签名算法失败: {e}"))?
-                    .flatten();
-                let result = handle
-                    .authenticate_publickey(
-                        username,
-                        PrivateKeyWithHashAlg::new(Arc::new(key), hash),
-                    )
-                    .await
-                    .map_err(|e| format!("公钥认证失败 {username}@{host}:{port}: {e}"))?;
-                if !result.success() {
-                    return Err(format!("公钥认证失败 {username}@{host}:{port}"));
-                }
-            }
-        }
+            })?;
+        Self::authenticate_handle(&mut handle, host, port, username, auth, secret, auth_prefix)
+            .await?;
         Ok(handle)
     }
 
@@ -434,82 +494,57 @@ impl Session {
                 jump.username.as_str()
             };
             let jump_secret = profiles::load_secret(&profiles::jump_secret_key(&jump.host, jump_user));
-            let handle = Self::connect_one(
-                Arc::clone(&config),
-                &jump.host,
-                jump.port,
-                jump_user,
-                jump.auth.clone(),
-                jump_secret,
-                host_key_tx.clone(),
-                &ctx,
-            )
-            .await
-            .map_err(|e| format!("{hop_name}: {e}"))?;
+            // Any hop after the first is reached through a direct-tcpip channel on the
+            // previous hop, so the full ProxyJump chain is honoured.
+            let handle = if let Some(prev) = &current_handle {
+                Self::connect_via_handle(
+                    Arc::clone(&config),
+                    prev,
+                    &jump.host,
+                    jump.port,
+                    jump_user,
+                    jump.auth.clone(),
+                    jump_secret,
+                    host_key_tx.clone(),
+                    &ctx,
+                    "",
+                    "",
+                )
+                .await
+                .map_err(|e| format!("{hop_name}: {e}"))?
+            } else {
+                Self::connect_one(
+                    Arc::clone(&config),
+                    &jump.host,
+                    jump.port,
+                    jump_user,
+                    jump.auth.clone(),
+                    jump_secret,
+                    host_key_tx.clone(),
+                    &ctx,
+                )
+                .await
+                .map_err(|e| format!("{hop_name}: {e}"))?
+            };
             current_handle = Some(Arc::new(handle));
         }
 
         // Now connect to the final target through the last jump host (if any).
         let final_handle = if let Some(jump_handle) = &current_handle {
-            // Open a direct-tcpip channel through the jump host to reach the target.
-            let channel = jump_handle
-                .channel_open_direct_tcpip(host, port as u32, "127.0.0.1", 0)
-                .await
-                .map_err(|e| format!("通过跳板机打开隧道失败: {e}"))?;
-            let stream = channel.into_stream();
-            let error_slot = Arc::new(Mutex::new(None));
-            let handler = SshHandler {
-                host: host.to_owned(),
+            let handle = Self::connect_via_handle(
+                config,
+                jump_handle,
+                host,
                 port,
-                error: Arc::clone(&error_slot),
-                host_key_tx: host_key_tx.clone(),
-                ctx: ctx.clone(),
-            };
-            let mut handle = client::connect_stream(config, stream, handler)
-                .await
-                .map_err(|err| match error_slot.lock().ok().and_then(|slot| slot.clone()) {
-                    Some(msg) => msg,
-                    None => format!("通过跳板机 SSH 连接 {host}:{port} 失败: {err}"),
-                })?;
-
-            match auth.clone() {
-                AuthKind::Password => {
-                    let password = secret.clone().unwrap_or_default();
-                    let result = handle
-                        .authenticate_password(username, password)
-                        .await
-                        .map_err(|e| format!("目标机密码认证失败 {username}@{host}:{port}: {e}"))?;
-                    if !result.success() {
-                        return Err(format!("目标机密码认证失败 {username}@{host}:{port}"));
-                    }
-                }
-                AuthKind::Key { path } => {
-                    let resolved_path = crate::keys::expand_key_path(&path);
-                    if !resolved_path.is_file() {
-                        return Err(format!(
-                            "找不到私钥文件: {}（请重新上传或选择私钥）",
-                            resolved_path.display()
-                        ));
-                    }
-                    let key = load_secret_key(&resolved_path, secret.as_deref())
-                        .map_err(|e| format!("读取私钥失败 ({}): {e}", resolved_path.display()))?;
-                    let hash = handle
-                        .best_supported_rsa_hash()
-                        .await
-                        .map_err(|e| format!("协商 RSA 签名算法失败: {e}"))?
-                        .flatten();
-                    let result = handle
-                        .authenticate_publickey(
-                            username,
-                            PrivateKeyWithHashAlg::new(Arc::new(key), hash),
-                        )
-                        .await
-                        .map_err(|e| format!("目标机公钥认证失败 {username}@{host}:{port}: {e}"))?;
-                    if !result.success() {
-                        return Err(format!("目标机公钥认证失败 {username}@{host}:{port}"));
-                    }
-                }
-            }
+                username,
+                auth,
+                secret,
+                host_key_tx,
+                &ctx,
+                "通过跳板机",
+                "目标机",
+            )
+            .await?;
             Arc::new(handle)
         } else {
             // Direct connection, no jump hosts.

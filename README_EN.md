@@ -6,7 +6,7 @@
 
 Local Terminal · SSH · SFTP · Remote File Editor · Live Server Monitor · AI Agent Session Transcript & Resume
 
-[![Version](https://img.shields.io/badge/Version-1.0.1-brightgreen.svg)](#build-from-source)
+[![Version](https://img.shields.io/badge/Version-1.0.2-brightgreen.svg)](#build-from-source)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#build-from-source)

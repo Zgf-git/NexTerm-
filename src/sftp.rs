@@ -2092,4 +2092,44 @@ mod tests {
         assert_eq!(parse_mode("10000"), None);
         assert_eq!(parse_mode("-644"), None);
     }
+
+    #[test]
+    fn chunked_read_reassembles_utf8_across_every_boundary() {
+        let repeated = "混合 ascii 与 émoji 🌍 e\u{301} ".repeat(40);
+        let samples = [
+            "hello 世界 🚀 café e\u{301} — fin\n",
+            "🚀🚀🚀",
+            "a中b🚀c\u{301}d",
+            repeated.as_str(),
+        ];
+        for sample in samples {
+            let bytes = sample.as_bytes();
+            for max_bytes in [4usize, 5, 7, 8, 13, 16, 31, 64, 4096] {
+                let mut offset = 0usize;
+                let mut assembled = String::new();
+                let mut rounds = 0usize;
+                loop {
+                    assert!(offset <= bytes.len());
+                    let remaining = &bytes[offset..];
+                    let read_len = remaining.len().min(max_bytes + 1);
+                    let (text, truncated) = decode_text_chunk(&remaining[..read_len], max_bytes)
+                        .unwrap_or_else(|e| {
+                            panic!("decode failed at offset {offset}, max_bytes {max_bytes}: {e}")
+                        });
+                    assert!(!text.is_empty(), "no progress at offset {offset}");
+                    assembled.push_str(&text);
+                    offset += text.len();
+                    rounds += 1;
+                    assert!(rounds < 10_000, "chunk loop did not converge");
+                    if !truncated {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    assembled, sample,
+                    "reassembly mismatch for max_bytes={max_bytes}"
+                );
+            }
+        }
+    }
 }

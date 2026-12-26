@@ -105,6 +105,29 @@ pub fn extract_lines(term: &Term<EventProxy>) -> Vec<String> {
     lines
 }
 
+/// Longest run of consecutive backticks in `text`. Used to pick a Markdown code fence that
+/// content containing ``` (or longer runs) cannot close prematurely.
+fn longest_backtick_run(text: &str) -> usize {
+    let mut longest = 0usize;
+    for line in text.lines() {
+        let mut run = 0usize;
+        for ch in line.chars() {
+            if ch == '`' {
+                run += 1;
+                longest = longest.max(run);
+            } else {
+                run = 0;
+            }
+        }
+    }
+    longest
+}
+
+/// Backtick fence strictly longer than any backtick run in the enclosed content (min 3).
+fn markdown_fence(longest_run: usize) -> String {
+    "`".repeat(longest_run.max(2) + 1)
+}
+
 pub fn format_transcript(record: &TranscriptRecord, format: TranscriptFormat) -> Result<String, String> {
     match format {
         TranscriptFormat::Markdown => {
@@ -114,19 +137,22 @@ pub fn format_transcript(record: &TranscriptRecord, format: TranscriptFormat) ->
             out.push_str(&format!("- **会话来源**：{}\n", record.source));
             out.push_str(&format!("- **记录行数**：{}\n\n", record.line_count));
             out.push_str("## 终端输出记录\n\n");
-            // Choose a fence longer than any backtick run in the content.
-            let fence = if record.lines.iter().any(|l| l.contains("```")) {
-                "~~~~"
-            } else {
-                "```"
-            };
-            out.push_str(fence);
+            // Choose a fence longer than any backtick run in the content so neither ``` nor
+            // longer runs (nor tildes) can terminate the code block early.
+            let longest = record
+                .lines
+                .iter()
+                .map(|l| longest_backtick_run(l))
+                .max()
+                .unwrap_or(0);
+            let fence = markdown_fence(longest);
+            out.push_str(&fence);
             out.push_str("text\n");
             for line in &record.lines {
                 out.push_str(line);
                 out.push('\n');
             }
-            out.push_str(fence);
+            out.push_str(&fence);
             out.push('\n');
             Ok(out)
         }
@@ -285,11 +311,7 @@ pub fn build_debug_prompt(
     let (_, stamp_human) = current_timestamp_strings();
     let selected = selected_text.trim();
 
-    let sel_fence = if selected.contains("```") {
-        "~~~~"
-    } else {
-        "```"
-    };
+    let sel_fence = markdown_fence(longest_backtick_run(selected));
 
     // Keep up to the last 40 lines of context so the prompt stays high-signal.
     let context_slice = if recent_lines.len() > 40 {
@@ -297,11 +319,13 @@ pub fn build_debug_prompt(
     } else {
         recent_lines
     };
-    let ctx_fence = if context_slice.iter().any(|l| l.contains("```")) {
-        "~~~~"
-    } else {
-        "```"
-    };
+    let ctx_fence = markdown_fence(
+        context_slice
+            .iter()
+            .map(|l| longest_backtick_run(l))
+            .max()
+            .unwrap_or(0),
+    );
 
     let mut out = String::new();
     out.push_str("请帮我分析以下终端报错/输出，定位根本原因，并给出最小、可直接执行的修复步骤。\n\n");
@@ -309,22 +333,22 @@ pub fn build_debug_prompt(
     out.push_str(&format!("- **来源**：{source}\n"));
     out.push_str(&format!("- **时间**：{stamp_human}\n\n"));
     out.push_str("### 选中的关键输出 / 报错\n");
-    out.push_str(sel_fence);
+    out.push_str(&sel_fence);
     out.push_str("text\n");
     out.push_str(selected);
     out.push('\n');
-    out.push_str(sel_fence);
+    out.push_str(&sel_fence);
     out.push_str("\n\n");
 
     if !context_slice.is_empty() {
         out.push_str("### 最近终端上下文\n");
-        out.push_str(ctx_fence);
+        out.push_str(&ctx_fence);
         out.push_str("text\n");
         for line in context_slice {
             out.push_str(line);
             out.push('\n');
         }
-        out.push_str(ctx_fence);
+        out.push_str(&ctx_fence);
         out.push('\n');
     }
 
@@ -396,8 +420,17 @@ mod tests {
             lines: vec!["```rust".to_owned(), "fn main() {}".to_owned()],
         };
         let md = format_transcript(&rec, TranscriptFormat::Markdown).unwrap();
-        assert!(md.contains("~~~~text\n"));
+        assert!(md.contains("````text\n"));
         assert!(md.contains("fn main() {}"));
+        // Content with both ``` and ~~~~ must still be fenced by the longer backtick run.
+        let tricky = TranscriptRecord {
+            lines: vec!["```rust".to_owned(), "~~~~".to_owned(), "`````".to_owned()],
+            line_count: 3,
+            ..rec
+        };
+        let md = format_transcript(&tricky, TranscriptFormat::Markdown).unwrap();
+        assert!(md.contains("``````text\n"));
+        assert!(md.ends_with("``````\n"));
     }
 
     #[test]

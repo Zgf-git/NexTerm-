@@ -76,6 +76,17 @@ struct AutoReconnect {
     cancelled: bool,
 }
 
+/// Apply a change of the global "SSH auto-reconnect" switch to a pane's state.
+/// Turning it off pauses pending retries; turning it back on must clear the cancelled flag
+/// (and restart the attempt budget), otherwise the pane would stay cancelled forever.
+fn apply_auto_reconnect_switch(ar: &mut AutoReconnect, enabled: bool) {
+    ar.next_at = None;
+    ar.cancelled = !enabled;
+    if enabled {
+        ar.attempts = 0;
+    }
+}
+
 struct Pane {
     id: u64,
     profile: Profile,
@@ -571,27 +582,33 @@ impl TerminalView {
 
         // Use discrete raw wheel / zoom events so a single notch changes font size by exactly 1px
         // instead of firing on every frame of egui's smooth zoom animation.
-        let (scroll_y, wheel_steps, zoom_steps, ctrl_held) = ui.input(|input| {
-            let mut wheel_steps = 0i32;
-            let mut zoom_steps = 0i32;
-            for ev in &input.events {
-                match ev {
-                    Event::MouseWheel { delta, .. } if delta.y != 0.0 => {
-                        wheel_steps += if delta.y > 0.0 { 1 } else { -1 };
+        let (scroll_y, wheel_steps, zoom_steps, ctrl_held, shift_held, mod_bits) =
+            ui.input(|input| {
+                let mut wheel_steps = 0i32;
+                let mut zoom_steps = 0i32;
+                for ev in &input.events {
+                    match ev {
+                        Event::MouseWheel { delta, .. } if delta.y != 0.0 => {
+                            wheel_steps += if delta.y > 0.0 { 1 } else { -1 };
+                        }
+                        Event::Zoom(factor) if (*factor - 1.0).abs() > 0.001 => {
+                            zoom_steps += if *factor > 1.0 { 1 } else { -1 };
+                        }
+                        _ => {}
                     }
-                    Event::Zoom(factor) if (*factor - 1.0).abs() > 0.001 => {
-                        zoom_steps += if *factor > 1.0 { 1 } else { -1 };
-                    }
-                    _ => {}
                 }
-            }
-            (
-                input.smooth_scroll_delta.y,
-                wheel_steps,
-                zoom_steps,
-                input.modifiers.command || input.modifiers.ctrl,
-            )
-        });
+                let mod_bits = (input.modifiers.shift as u8) * 4
+                    + (input.modifiers.alt as u8) * 8
+                    + (input.modifiers.ctrl as u8) * 16;
+                (
+                    input.smooth_scroll_delta.y,
+                    wheel_steps,
+                    zoom_steps,
+                    input.modifiers.command || input.modifiers.ctrl,
+                    input.modifiers.shift,
+                    mod_bits,
+                )
+            });
         if response.hovered() && !menu_open {
             if ctrl_held {
                 let steps = if wheel_steps != 0 {
@@ -604,14 +621,46 @@ impl TerminalView {
                     ctx.request_repaint();
                 }
             } else if scroll_y != 0.0 {
-                self.scroll_acc += scroll_y;
-                let lines = (self.scroll_acc / cell_h).trunc() as i32;
+                let lines = take_scroll_lines(&mut self.scroll_acc, scroll_y, cell_h);
+                // Keep egui repainting until its smoothed wheel delta has fully decayed.
+                // Without this a single notch from an idle terminal delivers only the first
+                // fraction of the delta (often less than one cell), so nothing moves.
+                ctx.request_repaint();
                 if lines != 0 {
-                    self.scroll_acc -= lines as f32 * cell_h;
-                    if let Ok(mut term) = self.session.term.lock() {
+                    let mode = self
+                        .session
+                        .term
+                        .lock()
+                        .map(|term| *term.mode())
+                        .unwrap_or(TermMode::empty());
+                    let mouse_tracking = !shift_held && mode.intersects(TermMode::MOUSE_MODE);
+                    if mouse_tracking {
+                        // The application asked for mouse events: forward the wheel as
+                        // SGR/X10 mouse buttons 64/65 so TUIs can scroll their own content.
+                        let (row, col) = pointer_pos
+                            .map(|pos| {
+                                clamp_cell(
+                                    pos,
+                                    content_rect.min,
+                                    cell_w,
+                                    cell_h,
+                                    self.cols,
+                                    self.rows,
+                                )
+                            })
+                            .unwrap_or((0, 0));
+                        let bytes = encode_mouse_wheel(mode, lines, row, col, mod_bits);
+                        self.write_bytes(&bytes);
+                    } else if mode.contains(TermMode::ALT_SCREEN) {
+                        // Alternate screen has no scrollback; xterm alternate scroll (1007)
+                        // turns the wheel into cursor up/down keys for pagers/full-screen TUIs.
+                        if mode.contains(TermMode::ALTERNATE_SCROLL) {
+                            let bytes = alternate_scroll_bytes(mode, lines);
+                            self.write_bytes(&bytes);
+                        }
+                    } else if let Ok(mut term) = self.session.term.lock() {
                         term.scroll_display(Scroll::Delta(lines));
                     }
-                    ctx.request_repaint();
                 }
             }
         }
@@ -1719,7 +1768,11 @@ pub struct App {
     open_editors: Vec<OpenEditorTab>,
     active_editor: usize,
     editor_window_open: bool,
-    close_after_save: std::collections::HashSet<usize>,
+    /// `(tab_id, remote_path)` of editors that should be closed once their pending save
+    /// succeeds. Keyed by path rather than positional index so removing other tabs never
+    /// invalidates the marker; scoped by tab because two SSH tabs can show the same path
+    /// on different hosts.
+    close_after_save: std::collections::HashSet<(u64, String)>,
     syntax_cache: SyntaxCache,
     command_palette: CommandPaletteState,
     settings: Settings,
@@ -2386,7 +2439,11 @@ impl App {
         while let Ok(message) = self.sftp_rx.try_recv() {
             match &message.event {
                 sftp::SftpEvent::FileContent { path, result, append } => {
-                    if let Some(open) = self.open_editors.iter_mut().find(|o| o.session.remote_path == *path) {
+                    if let Some(open) = self
+                        .open_editors
+                        .iter_mut()
+                        .find(|o| o.owner_tab_id == message.tab_id && o.session.remote_path == *path)
+                    {
                         match result {
                             Ok(chunk) => {
                                 if *append {
@@ -2423,20 +2480,20 @@ impl App {
                     let mut saved_idx: Option<usize> = None;
                     let saved_ok = matches!(outcome, SaveOutcome::Saved { .. });
                     let conflicted = matches!(outcome, SaveOutcome::Conflict { .. });
+                    let key = (message.tab_id, path.clone());
                     for (i, open) in self.open_editors.iter_mut().enumerate() {
-                        if open.session.remote_path == *path {
+                        if open.owner_tab_id == message.tab_id && open.session.remote_path == *path {
                             open.session.apply_saved(outcome.clone());
                             saved_idx = Some(i);
                         }
                     }
                     if let Some(idx) = saved_idx {
                         if conflicted {
-                            self.close_after_save.remove(&idx);
+                            self.close_after_save.remove(&key);
                         }
-                        let close_after = self.close_after_save.remove(&idx);
+                        let close_after = self.close_after_save.remove(&key);
                         if close_after && saved_ok {
                             self.open_editors.remove(idx);
-                            self.close_after_save.clear();
                             if self.open_editors.is_empty() {
                                 self.editor_window_open = false;
                                 self.active_editor = 0;
@@ -4780,7 +4837,9 @@ impl App {
 
     fn open_remote_editor(&mut self, ctx: &egui::Context, tab_id: u64, remote_path: String) {
         self.editor_window_open = true;
-        if let Some(idx) = self.open_editors.iter().position(|o| o.session.remote_path == remote_path) {
+        if let Some(idx) = self.open_editors.iter().position(|o| {
+            o.owner_tab_id == tab_id && o.session.remote_path == remote_path
+        }) {
             self.active_editor = idx;
             self.open_editors[idx].session.focus_code_once = true;
             return;
@@ -4806,24 +4865,28 @@ impl App {
         );
     }
 
-    fn save_remote_editor(&mut self, ctx: &egui::Context, idx: usize, force: bool) {
-        let Some(owner_tab_id) = self.open_editors.get(idx).map(|o| o.owner_tab_id) else { return };
+    /// Spawns a remote save. Returns `true` only when a write request was actually issued
+    /// (so callers such as "save then close" don't arm a close on a rejected save).
+    fn save_remote_editor(&mut self, ctx: &egui::Context, idx: usize, force: bool) -> bool {
+        let Some(owner_tab_id) = self.open_editors.get(idx).map(|o| o.owner_tab_id) else {
+            return false;
+        };
         if self.open_editors[idx].session.saving
             || self.open_editors[idx].session.loading
             || self.open_editors[idx].session.loading_more
         {
-            return;
+            return false;
         }
         // Never write back a partially loaded file: it would silently truncate the remote tail.
         if self.open_editors[idx].session.truncated {
             self.open_editors[idx].session.error =
                 "当前只加载了文件的一部分，直接保存会覆盖丢失后面的内容。请先点击「加载剩余内容」加载完整文件后再保存。"
                     .to_owned();
-            return;
+            return false;
         }
         let Some(sftp) = self.find_sftp_session(owner_tab_id) else {
             self.open_editors[idx].session.error = "SFTP 连接已断开，请重新连接后再保存（本地草稿已保留）".to_owned();
-            return;
+            return false;
         };
         let open = &mut self.open_editors[idx];
         open.session.saving = true;
@@ -4842,6 +4905,7 @@ impl App {
             self.sftp_tx.clone(),
             ctx.clone(),
         );
+        true
     }
 
     fn reload_remote_editor(&mut self, ctx: &egui::Context, idx: usize) {
@@ -4897,7 +4961,9 @@ impl App {
             self.open_editors[idx].session.close_confirm = true;
             self.editor_window_open = true;
         } else {
-            self.open_editors.remove(idx);
+            let removed = self.open_editors.remove(idx);
+            self.close_after_save
+                .remove(&(removed.owner_tab_id, removed.session.remote_path));
             if self.open_editors.is_empty() {
                 self.editor_window_open = false;
                 self.active_editor = 0;
@@ -5072,16 +5138,28 @@ impl App {
         }
         if let Some((idx, action)) = pending_action {
             match action {
-                EditorAction::Save => self.save_remote_editor(ctx, idx, false),
-                EditorAction::ForceSave => self.save_remote_editor(ctx, idx, true),
+                EditorAction::Save => {
+                    self.save_remote_editor(ctx, idx, false);
+                }
+                EditorAction::ForceSave => {
+                    self.save_remote_editor(ctx, idx, true);
+                }
                 EditorAction::Reload => self.reload_remote_editor(ctx, idx),
                 EditorAction::LoadMore => self.load_more_remote_editor(ctx, idx),
                 EditorAction::SaveThenClose => {
-                    self.save_remote_editor(ctx, idx, false);
-                    self.close_after_save.insert(idx);
+                    let key = self.open_editors.get(idx).map(|o| {
+                        (o.owner_tab_id, o.session.remote_path.clone())
+                    });
+                    if self.save_remote_editor(ctx, idx, false)
+                        && let Some(key) = key
+                    {
+                        self.close_after_save.insert(key);
+                    }
                 }
                 EditorAction::CloseDiscard => {
-                    self.open_editors.remove(idx);
+                    let removed = self.open_editors.remove(idx);
+                    self.close_after_save
+                        .remove(&(removed.owner_tab_id, removed.session.remote_path));
                     if self.open_editors.is_empty() {
                         self.editor_window_open = false;
                         self.active_editor = 0;
@@ -5877,12 +5955,10 @@ impl App {
                             .changed()
                         {
                             settings_changed = true;
-                            if !self.settings.ssh_auto_reconnect {
-                                for tab in &mut self.tabs {
-                                    for pane in &mut tab.panes {
-                                        pane.auto_reconnect.next_at = None;
-                                        pane.auto_reconnect.cancelled = true;
-                                    }
+                            let enabled = self.settings.ssh_auto_reconnect;
+                            for tab in &mut self.tabs {
+                                for pane in &mut tab.panes {
+                                    apply_auto_reconnect_switch(&mut pane.auto_reconnect, enabled);
                                 }
                             }
                         }
@@ -7263,6 +7339,69 @@ fn adjust_font_size(font_size: &mut f32, delta: f32) {
     *font_size = (*font_size + delta).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
 }
 
+/// Convert a smoothed wheel delta (in points) into whole terminal lines, carrying the
+/// fractional remainder to the next frame. Positive lines scroll toward older output (up).
+fn take_scroll_lines(acc: &mut f32, delta: f32, cell_h: f32) -> i32 {
+    let cell_h = cell_h.max(1.0);
+    *acc += delta;
+    let lines = (*acc / cell_h).trunc() as i32;
+    if lines != 0 {
+        *acc -= lines as f32 * cell_h;
+    }
+    lines
+}
+
+/// Encode wheel steps as mouse input for applications that enabled mouse tracking.
+/// Modern apps expect SGR 1006 (`ESC [ < Cb ; Cx ; Cy M`), older ones X10 (`ESC [ M` + bytes).
+fn encode_mouse_wheel(mode: TermMode, lines: i32, row: usize, col: usize, mod_bits: u8) -> Vec<u8> {
+    if lines == 0 {
+        return Vec::new();
+    }
+    let button = if lines > 0 { 64u8 } else { 65u8 };
+    let cb = button.saturating_add(mod_bits);
+    let col1 = col + 1;
+    let row1 = row + 1;
+    let steps = lines.unsigned_abs().min(16) as usize;
+    let mut out = Vec::with_capacity(steps * 12);
+    for _ in 0..steps {
+        if mode.contains(TermMode::SGR_MOUSE) {
+            out.extend_from_slice(format!("\x1b[<{cb};{col1};{row1}M").as_bytes());
+        } else {
+            out.extend_from_slice(b"\x1b[M");
+            if mode.contains(TermMode::UTF8_MOUSE) {
+                for value in [32 + cb as usize, 32 + col1, 32 + row1] {
+                    if let Some(ch) = char::from_u32(value as u32) {
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                }
+            } else {
+                out.push(32 + cb);
+                out.push((32 + col1.min(223)) as u8);
+                out.push((32 + row1.min(223)) as u8);
+            }
+        }
+    }
+    out
+}
+
+/// xterm alternate scroll (DECSET 1007): on the alternate screen without mouse tracking,
+/// a wheel notch is sent as cursor up/down so pagers and full-screen TUIs can scroll.
+fn alternate_scroll_bytes(mode: TermMode, lines: i32) -> Vec<u8> {
+    let seq: &[u8] = match (lines > 0, mode.contains(TermMode::APP_CURSOR)) {
+        (true, true) => b"\x1bOA",
+        (true, false) => b"\x1b[A",
+        (false, true) => b"\x1bOB",
+        (false, false) => b"\x1b[B",
+    };
+    let steps = lines.unsigned_abs().min(32) as usize;
+    let mut out = Vec::with_capacity(steps * seq.len());
+    for _ in 0..steps {
+        out.extend_from_slice(seq);
+    }
+    out
+}
+
 fn cell_at(
     pos: Pos2,
     origin: Pos2,
@@ -7374,6 +7513,44 @@ mod tests {
     }
 
     #[test]
+    fn scroll_lines_accumulate_fractional_smooth_delta() {
+        let mut acc = 0.0;
+        assert_eq!(take_scroll_lines(&mut acc, 12.5, 20.0), 0);
+        assert_eq!(take_scroll_lines(&mut acc, 12.5, 20.0), 1);
+        assert_eq!(take_scroll_lines(&mut acc, -25.0, 20.0), -1);
+        assert!(acc.abs() < 1e-4);
+    }
+
+    #[test]
+    fn mouse_wheel_encoding_uses_sgr_and_legacy_protocols() {
+        let sgr = TermMode::SGR_MOUSE | TermMode::MOUSE_REPORT_CLICK;
+        assert_eq!(
+            encode_mouse_wheel(sgr, 1, 1, 0, 0).as_slice(),
+            b"\x1b[<64;1;2M"
+        );
+        assert_eq!(
+            encode_mouse_wheel(sgr, -2, 2, 4, 0).as_slice(),
+            b"\x1b[<65;5;3M\x1b[<65;5;3M"
+        );
+        let legacy = TermMode::MOUSE_REPORT_CLICK;
+        assert_eq!(
+            encode_mouse_wheel(legacy, 1, 0, 0, 0),
+            vec![0x1b, b'[', b'M', 96, 33, 33]
+        );
+        assert!(encode_mouse_wheel(sgr, 0, 0, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn alternate_scroll_emits_arrow_keys() {
+        let normal = TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL;
+        assert_eq!(alternate_scroll_bytes(normal, 2).as_slice(), b"\x1b[A\x1b[A");
+        assert_eq!(alternate_scroll_bytes(normal, -1).as_slice(), b"\x1b[B");
+        let app = normal | TermMode::APP_CURSOR;
+        assert_eq!(alternate_scroll_bytes(app, 1).as_slice(), b"\x1bOA");
+        assert_eq!(alternate_scroll_bytes(app, -1).as_slice(), b"\x1bOB");
+    }
+
+    #[test]
     fn auto_reconnect_delay_backs_off_and_caps() {
         assert_eq!(auto_reconnect_delay(0), std::time::Duration::from_secs(2));
         assert_eq!(auto_reconnect_delay(1), std::time::Duration::from_secs(4));
@@ -7381,5 +7558,321 @@ mod tests {
         assert_eq!(auto_reconnect_delay(3), std::time::Duration::from_secs(16));
         assert_eq!(auto_reconnect_delay(4), std::time::Duration::from_secs(30));
         assert_eq!(auto_reconnect_delay(99), std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    fn auto_reconnect_switch_off_then_on_revives_pane() {
+        let mut ar = AutoReconnect {
+            had_connection: true,
+            attempts: 3,
+            next_at: Some(Instant::now()),
+            cancelled: false,
+        };
+        apply_auto_reconnect_switch(&mut ar, false);
+        assert!(ar.cancelled, "disabling the global switch must pause auto-reconnect");
+        assert!(ar.next_at.is_none(), "pending retry timer must be cleared when paused");
+
+        apply_auto_reconnect_switch(&mut ar, true);
+        assert!(!ar.cancelled, "re-enabling the switch must revive paused panes");
+        assert_eq!(ar.attempts, 0, "re-enabling restarts the retry budget");
+        assert!(ar.next_at.is_none());
+
+        // A pane cancelled explicitly (e.g. from the banner) is also revived by an
+        // explicit off -> on cycle of the global switch.
+        ar.cancelled = true;
+        ar.attempts = MAX_AUTO_RECONNECT_ATTEMPTS;
+        apply_auto_reconnect_switch(&mut ar, true);
+        assert!(!ar.cancelled);
+        assert!(ar.attempts < MAX_AUTO_RECONNECT_ATTEMPTS);
+    }
+
+    #[test]
+    fn terminal_view_headless_scroll_pointer_and_resize_flood() {
+        use alacritty_terminal::vte::ansi::Processor;
+
+        let ctx = egui::Context::default();
+        let theme_ref = theme::by_id("vscode-dark");
+        let shell = if cfg!(windows) { Some("cmd.exe") } else { Some("/bin/sh") };
+        let session = Session::spawn_local(&ctx, 80, 24, 2_000, shell).expect("spawn pty");
+        // Fill scrollback directly so wheel scrolling has history to move into.
+        {
+            let mut term = session.term.lock().expect("term lock");
+            let mut processor: Processor = Processor::new();
+            for i in 0..200 {
+                let line = format!("row-{i} ERROR 中文 🚀 {}\r\n", "x".repeat(40));
+                processor.advance(&mut *term, line.as_bytes());
+            }
+        }
+        let mut view = TerminalView::new(session, 42, DEFAULT_FONT_SIZE, false);
+        let mut clipboard: Option<arboard::Clipboard> = None;
+        let mut rect = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 640.0));
+        let mut time = 0.0f64;
+
+        let wheel = |delta_y: f32, modifiers: Modifiers| Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, delta_y),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers,
+        };
+        let run = |view: &mut TerminalView,
+                   clipboard: &mut Option<arboard::Clipboard>,
+                   rect: Rect,
+                   events: Vec<Event>,
+                   time: &mut f64| {
+            *time += 0.016;
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(*time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let c = ui.ctx().clone();
+                let _ = view.show(
+                    ui,
+                    &c,
+                    rect,
+                    theme_ref,
+                    DEFAULT_FONT_SIZE,
+                    DEFAULT_LINE_HEIGHT,
+                    true,
+                    Lang::Zh,
+                    clipboard,
+                    true,
+                    true,
+                );
+            });
+            out.textures_delta.clear();
+        };
+
+        // Focus acquisition (needs_focus) and pointer placement inside the view.
+        run(&mut view, &mut clipboard, rect, vec![], &mut time);
+        let pointer = Pos2::new(480.0, 320.0);
+        run(
+            &mut view,
+            &mut clipboard,
+            rect,
+            vec![Event::PointerMoved(pointer)],
+            &mut time,
+        );
+
+        // One wheel notch while otherwise idle must both request a repaint (drains egui's
+        // smoothed scroll delta across frames) and eventually move the display offset.
+        let before = view.session.term.lock().expect("term lock").grid().display_offset();
+        run(
+            &mut view,
+            &mut clipboard,
+            rect,
+            vec![wheel(1.0, Modifiers::NONE)],
+            &mut time,
+        );
+        assert!(
+            ctx.requested_repaint_last_pass(),
+            "wheel scrolling must request a repaint even when no full line accumulated yet"
+        );
+        for _ in 0..12 {
+            run(
+                &mut view,
+                &mut clipboard,
+                rect,
+                vec![wheel(1.0, Modifiers::NONE)],
+                &mut time,
+            );
+        }
+        for _ in 0..40 {
+            run(&mut view, &mut clipboard, rect, vec![], &mut time);
+        }
+        let after = view.session.term.lock().expect("term lock").grid().display_offset();
+        assert!(
+            after > before,
+            "wheel up over the terminal should scroll into scrollback (before={before}, after={after})"
+        );
+
+        // Ctrl + wheel adjusts font size instead of scrolling. Modifier state arrives via
+        // ModifiersChanged events (as a real backend sends it).
+        let font_before = view.font_size;
+        run(
+            &mut view,
+            &mut clipboard,
+            rect,
+            vec![
+                Event::ModifiersChanged(Modifiers::CTRL),
+                wheel(1.0, Modifiers::CTRL),
+            ],
+            &mut time,
+        );
+        run(
+            &mut view,
+            &mut clipboard,
+            rect,
+            vec![Event::ModifiersChanged(Modifiers::NONE)],
+            &mut time,
+        );
+        assert!(
+            view.font_size > font_before,
+            "ctrl+wheel up should zoom in (before={font_before}, after={})",
+            view.font_size
+        );
+
+        // Drag selection across cells, release, then click inside again.
+        let start = Pos2::new(60.0, 60.0);
+        run(
+            &mut view,
+            &mut clipboard,
+            rect,
+            vec![
+                Event::PointerMoved(start),
+                Event::PointerButton {
+                    pos: start,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            &mut time,
+        );
+        for step in 1..=8 {
+            let p = Pos2::new(60.0 + step as f32 * 12.0, 60.0 + step as f32 * 4.0);
+            run(
+                &mut view,
+                &mut clipboard,
+                rect,
+                vec![Event::PointerMoved(p)],
+                &mut time,
+            );
+        }
+        let end = Pos2::new(156.0, 92.0);
+        run(
+            &mut view,
+            &mut clipboard,
+            rect,
+            vec![Event::PointerButton {
+                pos: end,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+            &mut time,
+        );
+
+        // Random safe input flood: pointer moves, non-executing keys (no Enter), Unicode text,
+        // IME preedit/commit, and wheel events in both directions.
+        let mut rng = 0x5EED_1234_ABCD_0001u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for frame in 0..120 {
+            let mut events = Vec::new();
+            match frame % 6 {
+                0 => events.push(Event::PointerMoved(Pos2::new(
+                    (next() % 950) as f32,
+                    (next() % 630) as f32,
+                ))),
+                1 => {
+                    let k = [
+                        Key::ArrowLeft,
+                        Key::ArrowRight,
+                        Key::ArrowUp,
+                        Key::ArrowDown,
+                        Key::Backspace,
+                        Key::Tab,
+                        Key::Escape,
+                    ][(next() % 7) as usize];
+                    events.push(Event::Key {
+                        key: k,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+                2 => events.push(Event::Text(
+                    ["a", "中", "🚀", " "][(next() % 4) as usize].to_owned(),
+                )),
+                3 => events.push(Event::Ime(egui::ImeEvent::Preedit {
+                    text: "候选".to_owned(),
+                    active_range_chars: None,
+                })),
+                4 => events.push(Event::Ime(egui::ImeEvent::Commit("中文".to_owned()))),
+                _ => events.push(wheel(
+                    if next() & 1 == 0 { 1.0 } else { -1.0 },
+                    if next() & 1 == 0 {
+                        Modifiers::SHIFT
+                    } else {
+                        Modifiers::NONE
+                    },
+                )),
+            }
+            run(&mut view, &mut clipboard, rect, events, &mut time);
+        }
+
+        // Resize across extreme and normal sizes: grid and view dimensions stay in sync.
+        for (w, h) in [(300.0f32, 180.0f32), (1400.0, 900.0), (2.0, 2.0), (960.0, 640.0)] {
+            rect = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+            run(&mut view, &mut clipboard, rect, vec![], &mut time);
+            assert!(view.cols >= 2 && view.rows >= 1);
+            let term = view.session.term.lock().expect("term lock");
+            assert_eq!(term.grid().columns(), view.cols);
+            assert_eq!(term.grid().screen_lines(), view.rows);
+        }
+
+        // Ctrl+Shift+F opens the terminal search bar; typing and jumping stays panic-free.
+        run(
+            &mut view,
+            &mut clipboard,
+            rect,
+            vec![
+                Event::PointerMoved(pointer),
+                Event::PointerButton {
+                    pos: pointer,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: pointer,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            &mut time,
+        );
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+        for _ in 0..2 {
+            run(
+                &mut view,
+                &mut clipboard,
+                rect,
+                vec![Event::Key {
+                    key: Key::F,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: ctrl_shift,
+                }],
+                &mut time,
+            );
+        }
+        assert!(view.search.open, "Ctrl+Shift+F should open terminal search");
+        {
+            let term = view.session.term.lock().expect("term lock");
+            view.search.query = "row-199".to_owned();
+            view.search.update_matches(&term);
+        }
+        for _ in 0..10 {
+            run(&mut view, &mut clipboard, rect, vec![], &mut time);
+        }
+        assert!(
+            view.search.matches.is_empty() || view.search.current < view.search.matches.len()
+        );
     }
 }

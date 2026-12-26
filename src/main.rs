@@ -18,6 +18,8 @@ mod snippets;
 mod theme;
 mod transcript;
 mod ui_style;
+#[cfg(test)]
+mod stress_tests;
 
 use std::error::Error;
 

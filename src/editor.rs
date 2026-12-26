@@ -755,26 +755,45 @@ impl EditorSession {
                 .collect()
         };
 
-        let mut i = 0;
-        while i + ql <= total_chars {
-            let hit = if case_sensitive {
-                chars[i..i + ql] == q_lower[..]
-            } else {
-                lower_chars[i..i + ql] == q_lower[..]
-            };
-            if hit {
-                if self.match_char_ranges.len() >= MAX_SEARCH_MATCHES {
-                    break;
+        let hay: &[char] = if case_sensitive { &chars } else { &lower_chars };
+        let pat: &[char] = &q_lower;
+        // KMP prefix table: keeps the scan linear even for adversarial inputs such as a long
+        // run of one character with a near-matching query (naive slicing is O(n*m) there).
+        let mut prefix = vec![0usize; ql];
+        let mut k = 0usize;
+        for i in 1..ql {
+            while k > 0 && pat[i] != pat[k] {
+                k = prefix[k - 1];
+            }
+            if pat[i] == pat[k] {
+                k += 1;
+            }
+            prefix[i] = k;
+        }
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < total_chars {
+            if hay[i] == pat[j] {
+                i += 1;
+                j += 1;
+                if j == ql {
+                    if self.match_char_ranges.len() >= MAX_SEARCH_MATCHES {
+                        break;
+                    }
+                    let start = i - ql;
+                    let byte_start = char_byte_offsets[start];
+                    let byte_end = if i < total_chars {
+                        char_byte_offsets[i]
+                    } else {
+                        self.content.len()
+                    };
+                    self.match_byte_ranges.push((byte_start, byte_end));
+                    self.match_char_ranges.push((start, i));
+                    // Non-overlapping matches: continue right after this match.
+                    j = 0;
                 }
-                let byte_start = char_byte_offsets[i];
-                let byte_end = if i + ql < total_chars {
-                    char_byte_offsets[i + ql]
-                } else {
-                    self.content.len()
-                };
-                self.match_byte_ranges.push((byte_start, byte_end));
-                self.match_char_ranges.push((i, i + ql));
-                i += ql;
+            } else if j > 0 {
+                j = prefix[j - 1];
             } else {
                 i += 1;
             }
